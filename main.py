@@ -1,911 +1,1459 @@
 #!/usr/bin/env python3
-"""Wordless comedy entry: proud orange cat beside an overturned flowerpot.
+"""Cat Crime Scene: Wordless Comedy.
 
-Deterministically renders a 1024x1024 RGB PNG to /output/entry.png
-(respecting MAKEFUN_OUTPUT_DIR, falling back to ./entry.png if needed).
-Pure Python standard library + Pillow. No network, no assets, no text.
+Pure Python standard-library renderer that draws a 1024x1024 RGB cartoon
+illustration of a smug orange tabby cat sitting beside an overturned
+terracotta flowerpot, leaving behind spilled soil, paw prints, soil-smudged
+paws, and a single incriminating leaf stuck on its forehead.
+
+No third-party packages are used. All rasterization (with 2x supersampled
+anti-aliasing) and PNG encoding are implemented directly with the stdlib.
 """
+
+from __future__ import annotations
 
 import math
 import os
 import random
+import struct
+import zlib
+from typing import List, Sequence, Tuple
 
-from PIL import Image, ImageDraw, ImageFilter
+# ---------------------------------------------------------------------------
+# Output configuration
+# ---------------------------------------------------------------------------
 
-LOGICAL_SIZE = 1024
-SCALE = 3
+OUT_SIZE = 1024
+SUPERSAMPLE = 2
+CANVAS_SIZE = OUT_SIZE * SUPERSAMPLE
 
-# Palette engineered for instant thumbnail contrast:
-# cool deep teal wall | warm cream floor | vibrant orange cat |
-# earthy terracotta pot | rich dark chocolate soil | lush plant greens
-PALETTE = {
-    "teal_top": (11, 76, 86),
-    "teal_mid": (19, 114, 122),
-    "teal_hi": (38, 146, 152),
-    "teal_trim": (8, 58, 66),
-    "teal_trim_hi": (34, 134, 140),
-    "floor_top": (248, 226, 180),
-    "floor_bot": (255, 241, 208),
-    "floor_seam": (228, 198, 142),
-    "floor_grain": (240, 214, 162),
-    "shadow": (44, 30, 18),
-    "orange": (246, 142, 38),
-    "orange_hi": (255, 182, 88),
-    "orange_sh": (214, 104, 24),
-    "stripe": (184, 76, 16),
-    "cream": (255, 246, 228),
-    "cream_sh": (236, 214, 180),
-    "pink": (240, 128, 138),
-    "pink_soft": (248, 152, 156),
-    "terra": (202, 86, 44),
-    "terra_hi": (234, 128, 76),
-    "terra_sh": (146, 50, 24),
-    "terra_deep": (104, 32, 16),
-    "soil_deep": (40, 23, 13),
-    "soil_mid": (68, 42, 24),
-    "soil_hi": (112, 72, 42),
-    "soil_speck": (142, 98, 60),
-    "green": (38, 164, 84),
-    "green_hi": (88, 210, 114),
-    "green_sh": (22, 118, 58),
-    "green_stem": (34, 132, 66),
-    "ink": (36, 20, 12),
-    "white": (255, 255, 255),
-}
+DEFAULT_OUTPUT_PATH = "/output/entry.png"
+ENV_OUTPUT_DIR = "MAKEFUN_OUTPUT_DIR"
+OUTPUT_FILENAME = "entry.png"
+
+# ---------------------------------------------------------------------------
+# Named colour palette (RGB)
+# ---------------------------------------------------------------------------
+
+# Ink & shadows
+INK = (34, 24, 23)
+SHADOW_WALL = (19, 64, 74)
+SHADOW_FLOOR = (196, 174, 140)
+SHADOW_SOIL = (32, 20, 15)
+SHADOW_DARK = (52, 39, 30)
+
+# Wall & baseboard
+WALL_TEAL_TOP = (24, 83, 97)
+WALL_TEAL = (29, 98, 113)
+WALL_TEAL_LOW = (34, 110, 125)
+WALL_LIGHT_WASH = (68, 148, 156)
+BASEBOARD_LIGHT = (232, 214, 184)
+BASEBOARD_MAIN = (212, 189, 154)
+BASEBOARD_SHADE = (176, 151, 117)
+
+# Floor
+FLOOR_CREAM = (243, 227, 196)
+FLOOR_CREAM_ALT = (237, 219, 185)
+FLOOR_CREAM_WARM = (250, 238, 214)
+FLOOR_SEAM = (198, 172, 134)
+FLOOR_GRAIN = (218, 196, 160)
+
+# Terracotta flowerpot
+POT_DARK = (146, 54, 34)
+POT_MAIN = (199, 86, 52)
+POT_LIGHT = (229, 118, 76)
+POT_HIGHLIGHT = (242, 152, 108)
+POT_RIM_MAIN = (211, 95, 58)
+POT_RIM_SHADE = (159, 61, 38)
+POT_INTERIOR = (68, 37, 27)
+POT_INTERIOR_DEEP = (42, 22, 16)
+
+# Soil & paw prints
+SOIL_DEEP = (48, 30, 22)
+SOIL_MAIN = (72, 46, 34)
+SOIL_LIGHT = (99, 65, 48)
+SOIL_SPECK = (128, 88, 66)
+SOIL_SMUDGE = (64, 41, 30)
+PAW_PRINT_DARK = (62, 39, 29)
+PAW_PRINT_EDGE = (92, 62, 47)
+
+# Plant & leaves
+LEAF_DARK = (38, 102, 52)
+LEAF_MAIN = (62, 154, 78)
+LEAF_LIGHT = (104, 194, 96)
+LEAF_VEIN = (34, 86, 44)
+STEM_GREEN = (54, 128, 62)
+
+# Orange tabby cat
+CAT_ORANGE = (242, 141, 53)
+CAT_ORANGE_LIGHT = (250, 174, 88)
+CAT_ORANGE_SHADE = (206, 106, 32)
+CAT_STRIPE = (182, 82, 22)
+CAT_CREAM = (253, 237, 209)
+CAT_CREAM_SHADE = (232, 208, 174)
+CAT_EAR_PINK = (235, 144, 134)
+CAT_EAR_SHADE = (212, 112, 106)
+CAT_NOSE_PINK = (228, 116, 126)
+CAT_NOSE_LIGHT = (246, 160, 168)
+CAT_EYE_WHITE = (252, 249, 240)
+CAT_EYE_IRIS = (154, 186, 68)
+CAT_PUPIL = (28, 22, 20)
+CAT_WHISKER = (44, 32, 28)
+
+Color = Tuple[int, int, int]
+Point = Tuple[float, float]
 
 
-def lerp_color(c1, c2, t):
-    t = max(0.0, min(1.0, t))
-    return tuple(int(round(a + (b - a) * t)) for a, b in zip(c1, c2))
+# ---------------------------------------------------------------------------
+# Geometry & curve helpers
+# ---------------------------------------------------------------------------
+
+def clamp(value: float, lo: float, hi: float) -> float:
+    return lo if value < lo else hi if value > hi else value
 
 
-def with_alpha(rgb, alpha):
-    return (rgb[0], rgb[1], rgb[2], int(max(0, min(255, alpha))))
+def lerp(a: float, b: float, t: float) -> float:
+    return a + (b - a) * t
 
 
-def bezier_quad(p0, p1, p2, steps=28):
-    pts = []
-    for i in range(steps + 1):
-        t = i / steps
-        u = 1.0 - t
-        pts.append((
-            u * u * p0[0] + 2.0 * u * t * p1[0] + t * t * p2[0],
-            u * u * p0[1] + 2.0 * u * t * p1[1] + t * t * p2[1],
-        ))
-    return pts
+def lerp_color(c0: Color, c1: Color, t: float) -> Color:
+    t = clamp(t, 0.0, 1.0)
+    return (
+        int(round(c0[0] + (c1[0] - c0[0]) * t)),
+        int(round(c0[1] + (c1[1] - c0[1]) * t)),
+        int(round(c0[2] + (c1[2] - c0[2]) * t)),
+    )
 
 
-def bezier_cubic(p0, p1, p2, p3, steps=34):
-    pts = []
-    for i in range(steps + 1):
-        t = i / steps
-        u = 1.0 - t
-        pts.append((
-            u**3 * p0[0] + 3 * u**2 * t * p1[0] + 3 * u * t**2 * p2[0] + t**3 * p3[0],
-            u**3 * p0[1] + 3 * u**2 * t * p1[1] + 3 * u * t**2 * p2[1] + t**3 * p3[1],
-        ))
-    return pts
-
-
-def rotate_pt(px, py, cx, cy, angle_deg):
-    a = math.radians(angle_deg)
-    ca, sa = math.cos(a), math.sin(a)
-    dx, dy = px - cx, py - cy
+def rotate_point(x: float, y: float, cx: float, cy: float, angle: float) -> Point:
+    ca = math.cos(angle)
+    sa = math.sin(angle)
+    dx = x - cx
+    dy = y - cy
     return (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca)
 
 
-def ellipse_pts(cx, cy, rx, ry, angle_deg=0.0, steps=72):
-    pts = []
-    for i in range(steps):
-        t = 2.0 * math.pi * i / steps
-        x = cx + math.cos(t) * rx
-        y = cy + math.sin(t) * ry
-        pts.append(rotate_pt(x, y, cx, cy, angle_deg) if angle_deg else (x, y))
+def transform_points(
+    points: Sequence[Point],
+    tx: float = 0.0,
+    ty: float = 0.0,
+    angle: float = 0.0,
+    sx: float = 1.0,
+    sy: float = 1.0,
+) -> List[Point]:
+    ca = math.cos(angle)
+    sa = math.sin(angle)
+    out: List[Point] = []
+    for px, py in points:
+        x = px * sx
+        y = py * sy
+        out.append((tx + x * ca - y * sa, ty + x * sa + y * ca))
+    return out
+
+
+def sample_quad(p0: Point, p1: Point, p2: Point, steps: int = 16) -> List[Point]:
+    pts: List[Point] = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        x = mt * mt * p0[0] + 2.0 * mt * t * p1[0] + t * t * p2[0]
+        y = mt * mt * p0[1] + 2.0 * mt * t * p1[1] + t * t * p2[1]
+        pts.append((x, y))
     return pts
 
 
-def organic_blob_pts(cx, cy, rx, ry, wobble=0.10, seed=0.0, steps=76):
-    pts = []
-    for i in range(steps):
-        t = 2.0 * math.pi * i / steps
-        r = (
-            1.0
-            + wobble * math.sin(3.0 * t + seed)
-            + wobble * 0.50 * math.sin(5.0 * t + seed * 1.9)
-            + wobble * 0.22 * math.cos(7.0 * t - seed * 1.3)
+def sample_bezier(
+    p0: Point, p1: Point, p2: Point, p3: Point, steps: int = 24
+) -> List[Point]:
+    pts: List[Point] = []
+    for i in range(steps + 1):
+        t = i / steps
+        mt = 1.0 - t
+        mt2 = mt * mt
+        t2 = t * t
+        x = (
+            mt2 * mt * p0[0]
+            + 3.0 * mt2 * t * p1[0]
+            + 3.0 * mt * t2 * p2[0]
+            + t2 * t * p3[0]
         )
-        pts.append((cx + math.cos(t) * rx * r, cy + math.sin(t) * ry * r))
+        y = (
+            mt2 * mt * p0[1]
+            + 3.0 * mt2 * t * p1[1]
+            + 3.0 * mt * t2 * p2[1]
+            + t2 * t * p3[1]
+        )
+        pts.append((x, y))
     return pts
 
 
-def tapered_ribbon_pts(center_pts, w_start, w_end, bulge=0.0):
-    n = len(center_pts)
-    left, right = [], []
-    for i, (x, y) in enumerate(center_pts):
-        t = i / max(1, n - 1)
-        if i == 0:
-            dx, dy = center_pts[1][0] - x, center_pts[1][1] - y
-        elif i == n - 1:
-            dx, dy = x - center_pts[i - 1][0], y - center_pts[i - 1][1]
-        else:
-            dx = center_pts[i + 1][0] - center_pts[i - 1][0]
-            dy = center_pts[i + 1][1] - center_pts[i - 1][1]
-        ln = math.hypot(dx, dy) or 1.0
-        nx, ny = -dy / ln, dx / ln
-        hw = 0.5 * (w_start + (w_end - w_start) * t + bulge * math.sin(math.pi * t))
-        left.append((x + nx * hw, y + ny * hw))
-        right.append((x - nx * hw, y - ny * hw))
-    return left + list(reversed(right))
+def ellipse_points(
+    cx: float,
+    cy: float,
+    rx: float,
+    ry: float,
+    angle: float = 0.0,
+    steps: int = 48,
+) -> List[Point]:
+    ca = math.cos(angle)
+    sa = math.sin(angle)
+    pts: List[Point] = []
+    for i in range(steps):
+        theta = (2.0 * math.pi * i) / steps
+        lx = rx * math.cos(theta)
+        ly = ry * math.sin(theta)
+        pts.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
+    return pts
 
 
-class LayerCanvas:
-    """Supersampled RGBA canvas where translucent layers ALWAYS alpha-composite properly."""
+def make_leaf_polygon(
+    length: float, width: float, bend: float = 0.0, steps: int = 18
+) -> List[Point]:
+    """Local leaf extending from (0, 0) to (length, 0) with optional curve."""
+    upper = sample_bezier(
+        (0.0, 0.0),
+        (length * 0.28, -width * 0.92 + bend * 0.35),
+        (length * 0.72, -width * 0.78 + bend * 0.85),
+        (length, bend),
+        steps=steps,
+    )
+    lower = sample_bezier(
+        (length, bend),
+        (length * 0.70, width * 0.76 + bend * 0.85),
+        (length * 0.28, width * 0.88 + bend * 0.35),
+        (0.0, 0.0),
+        steps=steps,
+    )
+    return upper + lower[1:-1]
 
-    def __init__(self, logical_size=LOGICAL_SIZE, scale=SCALE):
-        self.logical = logical_size
+
+# ---------------------------------------------------------------------------
+# Pure-Python RGB Canvas rasterizer
+# ---------------------------------------------------------------------------
+
+class Canvas:
+    """RGB bytearray canvas operating in logical coordinates (scaled by SS)."""
+
+    def __init__(self, logical_w: int, logical_h: int, scale: int = 1) -> None:
+        self.logical_w = logical_w
+        self.logical_h = logical_h
         self.scale = scale
-        self.size = logical_size * scale
-        self.image = Image.new("RGBA", (self.size, self.size), (0, 0, 0, 255))
+        self.w = logical_w * scale
+        self.h = logical_h * scale
+        self.stride = self.w * 3
+        self.buf = bytearray(self.stride * self.h)
 
-    def new_layer(self):
-        return Image.new("RGBA", (self.size, self.size), (0, 0, 0, 0))
+    def clear(self, color: Color) -> None:
+        row = bytes(color) * self.w
+        stride = self.stride
+        buf = self.buf
+        for y in range(self.h):
+            off = y * stride
+            buf[off : off + stride] = row
 
-    def composite(self, layer):
-        self.image = Image.alpha_composite(self.image, layer)
+    def _fill_span(
+        self, y: int, x0: int, x1: int, color: Color, alpha: float = 1.0
+    ) -> None:
+        if y < 0 or y >= self.h:
+            return
+        if x0 < 0:
+            x0 = 0
+        if x1 > self.w:
+            x1 = self.w
+        span = x1 - x0
+        if span <= 0:
+            return
+        buf = self.buf
+        start = y * self.stride + x0 * 3
+        end = start + span * 3
+        if alpha >= 0.999:
+            buf[start:end] = bytes(color) * span
+            return
+        if alpha <= 0.001:
+            return
+        inv = 1.0 - alpha
+        cr = color[0] * alpha
+        cg = color[1] * alpha
+        cb = color[2] * alpha
+        i = start
+        while i < end:
+            buf[i] = int(buf[i] * inv + cr + 0.5)
+            buf[i + 1] = int(buf[i + 1] * inv + cg + 0.5)
+            buf[i + 2] = int(buf[i + 2] * inv + cb + 0.5)
+            i += 3
 
-    def paint_alpha(self, draw_fn):
-        """Run draw_fn(draw) on a fresh transparent layer and alpha-composite it cleanly."""
-        layer = self.new_layer()
-        draw_fn(ImageDraw.Draw(layer))
-        self.composite(layer)
-
-    def sc(self, val):
-        return val * self.scale
-
-    def spts(self, pts):
+    def fill_rect(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        color: Color,
+        alpha: float = 1.0,
+    ) -> None:
         s = self.scale
-        return [(x * s, y * s) for x, y in pts]
-
-    def sbox(self, x0, y0, x1, y1):
-        s = self.scale
-        return [x0 * s, y0 * s, x1 * s, y1 * s]
-
-    def poly(self, draw, pts, fill=None, outline=None, width=0.0):
-        sp = self.spts(pts)
-        if fill is not None:
-            draw.polygon(sp, fill=fill)
-        if outline is not None and width > 0:
-            self.stroke_closed(draw, pts, outline, width)
-
-    def stroke_closed(self, draw, pts, color, width):
-        sp = self.spts(pts)
-        w = max(1, int(round(self.sc(width))))
-        # Use joint="curve" with circular vertex caps only where needed; avoid wraparound spikes
-        r = w / 2.0
-        for px, py in sp:
-            pass
-        draw.line(sp + [sp[0]], fill=color, width=w, joint="curve")
-        p0 = sp[0]
-        draw.ellipse([p0[0] - r, p0[1] - r, p0[0] + r, p0[1] + r], fill=color)
-
-    def stroke(self, draw, pts, color, width, rounded_caps=True):
-        sp = self.spts(pts)
-        w = max(1, int(round(self.sc(width))))
-        draw.line(sp, fill=color, width=w, joint="curve")
-        if rounded_caps and sp:
-            r = w / 2.0
-            for px, py in (sp[0], sp[-1]):
-                draw.ellipse([px - r, py - r, px + r, py + r], fill=color)
-
-    def stroke_tapered(self, draw, center_pts, w_start, w_end, color, bulge=0.0):
-        pts = tapered_ribbon_pts(center_pts, w_start, w_end, bulge=bulge)
-        self.poly(draw, pts, fill=color)
-        # Round both ends nicely
-        for pt, w in ((center_pts[0], w_start), (center_pts[-1], w_end)):
-            if w > 0.5:
-                self.ellipse(draw, pt[0], pt[1], w * 0.5, w * 0.5, fill=color)
-
-    def ellipse(self, draw, cx, cy, rx, ry, fill=None, outline=None, width=0.0, angle=0.0):
-        pts = ellipse_pts(cx, cy, rx, ry, angle_deg=angle, steps=76)
-        self.poly(draw, pts, fill=fill, outline=outline, width=width)
-
-    def draw_soft_shadow(self, shapes, alpha=66, blur=10.0):
-        layer = self.new_layer()
-        d = ImageDraw.Draw(layer)
-        col = with_alpha(PALETTE["shadow"], alpha)
-        for kind, data in shapes:
-            if kind == "ellipse":
-                cx, cy, rx, ry, ang = data
-                self.ellipse(d, cx, cy, rx, ry, fill=col, angle=ang)
-            elif kind == "poly":
-                self.poly(d, data, fill=col)
-        if blur > 0:
-            layer = layer.filter(ImageFilter.GaussianBlur(radius=self.sc(blur)))
-        self.composite(layer)
-
-    def export_rgb(self):
-        small = self.image.resize((self.logical, self.logical), Image.LANCZOS)
-        return small.convert("RGB")
-
-
-def apply_masked_fill(target_layer, mask_img, draw_fn):
-    """Draw shapes onto a fresh layer and paste them clipped strictly to mask_img."""
-    overlay = Image.new("RGBA", target_layer.size, (0, 0, 0, 0))
-    draw_fn(ImageDraw.Draw(overlay))
-    clipped = Image.new("RGBA", target_layer.size, (0, 0, 0, 0))
-    clipped.paste(overlay, (0, 0), mask_img)
-    return Image.alpha_composite(target_layer, clipped)
-
-
-def make_mask(size, draw_fn):
-    m = Image.new("L", (size, size), 0)
-    draw_fn(ImageDraw.Draw(m))
-    return m
-
-
-def draw_background(cv, rng):
-    """Clean editorial teal wall with warm sunlit spotlight & bright cream floor."""
-    wall_h = 636
-    wall_px = int(cv.sc(wall_h))
-
-    base = Image.new("RGBA", (cv.size, cv.size), PALETTE["floor_top"] + (255,))
-    bd = ImageDraw.Draw(base)
-    for y in range(0, wall_px, 4):
-        t = y / max(1, wall_px)
-        col = lerp_color(PALETTE["teal_top"], PALETTE["teal_mid"], t ** 0.85)
-        bd.rectangle([0, y, cv.size, y + 4], fill=col + (255,))
-    for y in range(wall_px, cv.size, 4):
-        t = (y - wall_px) / max(1, cv.size - wall_px)
-        col = lerp_color(PALETTE["floor_top"], PALETTE["floor_bot"], t ** 0.9)
-        bd.rectangle([0, y, cv.size, y + 4], fill=col + (255,))
-    cv.image = base
-
-    # Soft radial wall glow behind the cat to make the orange silhouette SING
-    glow = cv.new_layer()
-    gd = ImageDraw.Draw(glow)
-    for rx, ry, a in [(450, 420, 22), (340, 320, 32), (235, 225, 34)]:
-        cv.ellipse(gd, 320, 385, rx, ry, fill=with_alpha(PALETTE["teal_hi"], a))
-    glow = glow.filter(ImageFilter.GaussianBlur(radius=cv.sc(28)))
-    wall_mask = make_mask(cv.size, lambda m: m.rectangle([0, 0, cv.size, wall_px], fill=255))
-    clipped_glow = Image.new("RGBA", (cv.size, cv.size), (0, 0, 0, 0))
-    clipped_glow.paste(glow, (0, 0), wall_mask)
-    cv.composite(clipped_glow)
-
-    # Subtle diagonal warm light beam from upper left across the teal wall
-    cv.paint_alpha(lambda d: cv.poly(
-        d, [(0, 0), (265, 0), (505, wall_h), (85, wall_h)],
-        fill=with_alpha(PALETTE["floor_bot"], 13)
-    ))
-
-    # Crisp wainscoting baseboard molding
-    def draw_trim(d):
-        d.rectangle(cv.sbox(0, wall_h - 18, 1024, wall_h + 12), fill=PALETTE["teal_trim"] + (255,))
-        d.rectangle(cv.sbox(0, wall_h - 18, 1024, wall_h - 11), fill=PALETTE["teal_trim_hi"] + (255,))
-        d.rectangle(cv.sbox(0, wall_h + 12, 1024, wall_h + 20), fill=with_alpha(PALETTE["shadow"], 48))
-
-        # Quiet perspective floorboard seams (kept light so dark pawprints rule!)
-        vp_x, vp_y = 512, 260
-        for bx in (-150, 70, 295, 520, 745, 970, 1190):
-            t = (wall_h + 12 - vp_y) / (1024 - vp_y)
-            tx = vp_x + (bx - vp_x) * t
-            cv.stroke(d, [(tx, wall_h + 12), (bx, 1024)],
-                      with_alpha(PALETTE["floor_seam"], 125), 2.8, rounded_caps=False)
-
-        # Gentle floor wood grain hints
-        for _ in range(14):
-            fy = rng.uniform(wall_h + 26, 1004)
-            fx = rng.uniform(20, 900)
-            fw = rng.uniform(55, 130)
-            cv.stroke(d, [(fx, fy), (fx + fw, fy + rng.uniform(-1.5, 1.5))],
-                      with_alpha(PALETTE["floor_grain"], 95), 2.4)
-
-        cv.stroke(d, [(0, wall_h + 12), (1024, wall_h + 12)],
-                  with_alpha(PALETTE["ink"], 80), 3.0, rounded_caps=False)
-
-    cv.paint_alpha(draw_trim)
-
-
-def draw_leaf(cv, draw, base_x, base_y, length, width, angle_deg,
-              color_light=None, color_dark=None, vein_color=None,
-              curve=0.14, outline_w=5.2, stem_len=0.0, shadow_only=False):
-    """Draw a clean two-tone botanical pointed leaf with properly clamped side veins."""
-    c_hi = color_light or PALETTE["green_hi"]
-    c_sh = color_dark or PALETTE["green"]
-    c_vein = vein_color or PALETTE["green_sh"]
-
-    a = math.radians(angle_deg)
-    ux, uy = math.cos(a), math.sin(a)
-    px, py = -uy, ux
-
-    mid_offset = length * curve
-    p0 = (base_x, base_y)
-    p1 = (base_x + ux * length * 0.46 + px * mid_offset,
-          base_y + uy * length * 0.46 + py * mid_offset)
-    p2 = (base_x + ux * length, base_y + uy * length)
-    spine = bezier_quad(p0, p1, p2, steps=26)
-
-    if stem_len > 0 and not shadow_only:
-        sb = (base_x - ux * stem_len, base_y - uy * stem_len)
-        cv.stroke(draw, [sb, p0], PALETTE["ink"], outline_w + 6.5)
-        cv.stroke(draw, [sb, p0], PALETTE["green_stem"], max(4.2, outline_w + 0.8))
-
-    upper_edge, lower_edge = [], []
-    n = len(spine)
-    for i, (sx, sy) in enumerate(spine):
-        t = i / (n - 1)
-        if i == 0:
-            dx, dy = spine[1][0] - sx, spine[1][1] - sy
-        elif i == n - 1:
-            dx, dy = sx - spine[i - 1][0], sy - spine[i - 1][1]
+        ix0 = max(0, int(round(min(x0, x1) * s)))
+        ix1 = min(self.w, int(round(max(x0, x1) * s)))
+        iy0 = max(0, int(round(min(y0, y1) * s)))
+        iy1 = min(self.h, int(round(max(y0, y1) * s)))
+        if ix1 <= ix0 or iy1 <= iy0:
+            return
+        if alpha >= 0.999:
+            row = bytes(color) * (ix1 - ix0)
+            span_bytes = (ix1 - ix0) * 3
+            stride = self.stride
+            buf = self.buf
+            for y in range(iy0, iy1):
+                off = y * stride + ix0 * 3
+                buf[off : off + span_bytes] = row
         else:
-            dx, dy = spine[i + 1][0] - spine[i - 1][0], spine[i + 1][1] - spine[i - 1][1]
-        ln = math.hypot(dx, dy) or 1.0
-        nx, ny = -dy / ln, dx / ln
-        hw = 0.5 * width * math.sin(math.pi * (t ** 0.78))
-        upper_edge.append((sx + nx * hw, sy + ny * hw))
-        lower_edge.append((sx - nx * hw, sy - ny * hw))
+            for y in range(iy0, iy1):
+                self._fill_span(y, ix0, ix1, color, alpha)
 
-    full_leaf = upper_edge + list(reversed(lower_edge))
-    if shadow_only:
-        cv.poly(draw, full_leaf, fill=c_sh)
-        return
+    def fill_vertical_gradient(
+        self,
+        y0: float,
+        y1: float,
+        c_top: Color,
+        c_bot: Color,
+    ) -> None:
+        s = self.scale
+        iy0 = max(0, int(round(y0 * s)))
+        iy1 = min(self.h, int(round(y1 * s)))
+        span_y = max(1, iy1 - iy0 - 1)
+        stride = self.stride
+        buf = self.buf
+        w = self.w
+        for y in range(iy0, iy1):
+            t = (y - iy0) / span_y
+            col = lerp_color(c_top, c_bot, t)
+            off = y * stride
+            buf[off : off + stride] = bytes(col) * w
 
-    upper_half = upper_edge + list(reversed(spine))
-    lower_half = spine + list(reversed(lower_edge))
+    def fill_circle(
+        self, cx: float, cy: float, r: float, color: Color, alpha: float = 1.0
+    ) -> None:
+        self.fill_ellipse(cx, cy, r, r, color, alpha=alpha, angle=0.0)
 
-    # Solid two-tone fill
-    cv.poly(draw, lower_half, fill=c_sh)
-    cv.poly(draw, upper_half, fill=c_hi)
+    def fill_ellipse(
+        self,
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        color: Color,
+        alpha: float = 1.0,
+        angle: float = 0.0,
+    ) -> None:
+        if rx <= 0.0 or ry <= 0.0:
+            return
+        s = self.scale
+        scx = cx * s
+        scy = cy * s
+        srx = rx * s
+        sry = ry * s
 
-    # Central midrib + properly interpolated side veins (guaranteed strictly inside leaf!)
-    cv.stroke(draw, spine[:-2], c_vein, max(2.6, outline_w * 0.62))
-    for frac in (0.30, 0.52, 0.72):
-        idx = int(frac * (n - 1))
-        vx, vy = spine[idx]
-        target_idx = min(n - 2, idx + 3)
-        ux_t, uy_t = upper_edge[target_idx]
-        lx_t, ly_t = lower_edge[target_idx]
-        cv.stroke(draw, [(vx, vy), (vx + (ux_t - vx) * 0.66, vy + (uy_t - vy) * 0.66)],
-                  c_vein, max(2.0, outline_w * 0.36))
-        cv.stroke(draw, [(vx, vy), (vx + (lx_t - vx) * 0.66, vy + (ly_t - vy) * 0.66)],
-                  c_vein, max(2.0, outline_w * 0.36))
+        if abs(angle) < 1e-6:
+            y0 = max(0, int(math.floor(scy - sry)))
+            y1 = min(self.h - 1, int(math.ceil(scy + sry)))
+            inv_ry2 = 1.0 / (sry * sry)
+            for y in range(y0, y1 + 1):
+                dy = (y + 0.5) - scy
+                t = 1.0 - dy * dy * inv_ry2
+                if t <= 0.0:
+                    continue
+                hw = srx * math.sqrt(t)
+                ix0 = int(round(scx - hw))
+                ix1 = int(round(scx + hw))
+                self._fill_span(y, ix0, ix1, color, alpha)
+            return
 
-    # Clean ink outline
-    cv.stroke_closed(draw, full_leaf, PALETTE["ink"], outline_w)
+        # Rotated ellipse solved analytically per scanline
+        ca = math.cos(angle)
+        sa = math.sin(angle)
+        irx2 = 1.0 / (srx * srx)
+        iry2 = 1.0 / (sry * sry)
+        a_coef = ca * ca * irx2 + sa * sa * iry2
+        b_coef = 2.0 * ca * sa * (irx2 - iry2)
+        c_coef = sa * sa * irx2 + ca * ca * iry2
+        extent_y = math.sqrt((srx * sa) ** 2 + (sry * ca) ** 2)
+        y0 = max(0, int(math.floor(scy - extent_y - 1.0)))
+        y1 = min(self.h - 1, int(math.ceil(scy + extent_y + 1.0)))
+        inv_2a = 1.0 / (2.0 * a_coef)
+        b2_4ac = b_coef * b_coef - 4.0 * a_coef * c_coef
+        for y in range(y0, y1 + 1):
+            dy = (y + 0.5) - scy
+            disc = b2_4ac * dy * dy + 4.0 * a_coef
+            if disc <= 0.0:
+                continue
+            sd = math.sqrt(disc)
+            mid = -b_coef * dy * inv_2a
+            half = sd * inv_2a
+            ix0 = int(round(scx + mid - half))
+            ix1 = int(round(scx + mid + half))
+            self._fill_span(y, ix0, ix1, color, alpha)
 
+    def fill_round_rect(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        r: float,
+        color: Color,
+        alpha: float = 1.0,
+    ) -> None:
+        if x1 < x0:
+            x0, x1 = x1, x0
+        if y1 < y0:
+            y0, y1 = y1, y0
+        r = max(0.0, min(r, (x1 - x0) * 0.5, (y1 - y0) * 0.5))
+        if r <= 0.01:
+            self.fill_rect(x0, y0, x1, y1, color, alpha)
+            return
+        self.fill_rect(x0 + r, y0, x1 - r, y1, color, alpha)
+        self.fill_rect(x0, y0 + r, x0 + r, y1 - r, color, alpha)
+        self.fill_rect(x1 - r, y0 + r, x1, y1 - r, color, alpha)
+        self.fill_circle(x0 + r, y0 + r, r, color, alpha)
+        self.fill_circle(x1 - r, y0 + r, r, color, alpha)
+        self.fill_circle(x0 + r, y1 - r, r, color, alpha)
+        self.fill_circle(x1 - r, y1 - r, r, color, alpha)
 
-def draw_soil_pawprint(cv, draw, cx, cy, size, angle_deg,
-                       fill=None, edge_fill=None):
-    """Unmistakable cat pawprint (heart-shaped main pad + 4 oval toes)."""
-    body_col = fill or PALETTE["soil_deep"]
-    rim_col = edge_fill or PALETTE["soil_mid"]
-    a = math.radians(angle_deg)
-    ux, uy = math.cos(a), math.sin(a)
-    px, py = -uy, ux
+    def fill_polygon(
+        self, points: Sequence[Point], color: Color, alpha: float = 1.0
+    ) -> None:
+        n = len(points)
+        if n < 3:
+            return
+        s = self.scale
+        scaled = [(p[0] * s, p[1] * s) for p in points]
+        ys = [p[1] for p in scaled]
+        min_y = max(0, int(math.floor(min(ys))))
+        max_y = min(self.h - 1, int(math.ceil(max(ys))))
+        if max_y < min_y:
+            return
 
-    def place(fx, fy):
-        return (cx + (ux * fx + px * fy) * size, cy + (uy * fx + py * fy) * size)
+        # Build non-horizontal edge list: (y0, y1, x_at_y0, inv_slope)
+        edges: List[Tuple[float, float, float, float]] = []
+        for i in range(n):
+            x0, y0 = scaled[i]
+            x1, y1 = scaled[(i + 1) % n]
+            if abs(y1 - y0) < 1e-7:
+                continue
+            if y0 < y1:
+                edges.append((y0, y1, x0, (x1 - x0) / (y1 - y0)))
+            else:
+                edges.append((y1, y0, x1, (x0 - x1) / (y0 - y1)))
 
-    # Main metacarpal pad
-    pad_pts = []
-    for i in range(44):
-        t = 2.0 * math.pi * i / 44
-        rx = 0.58 + 0.09 * math.cos(2.0 * t)
-        ry = 0.64 - 0.14 * math.cos(t)
-        pad_pts.append(place(math.cos(t) * rx * 0.78 - 0.16, math.sin(t) * ry * 0.88))
+        for y in range(min_y, max_y + 1):
+            sy = y + 0.5
+            xs: List[float] = []
+            for ey0, ey1, ex0, inv_m in edges:
+                if ey0 <= sy < ey1:
+                    xs.append(ex0 + (sy - ey0) * inv_m)
+            if len(xs) < 2:
+                continue
+            xs.sort()
+            for k in range(0, len(xs) - 1, 2):
+                ix0 = int(round(xs[k]))
+                ix1 = int(round(xs[k + 1]))
+                if ix1 > ix0:
+                    self._fill_span(y, ix0, ix1, color, alpha)
 
-    halo_pts = [place(math.cos(2 * math.pi * i / 36) * 0.51 - 0.16,
-                      math.sin(2 * math.pi * i / 36) * 0.64) for i in range(36)]
-    cv.poly(draw, halo_pts, fill=rim_col)
-    cv.poly(draw, pad_pts, fill=body_col)
-
-    # Four splayed oval toes
-    for fx, fy, rx, ry, tang in [
-        (0.50, -0.58, 0.25, 0.19, -24),
-        (0.77, -0.21, 0.27, 0.20, -8),
-        (0.77, 0.21, 0.27, 0.20, 8),
-        (0.50, 0.58, 0.25, 0.19, 24),
-    ]:
-        tx, ty = place(fx, fy)
-        cv.ellipse(draw, tx, ty, rx * size * 1.12, ry * size * 1.12,
-                   fill=rim_col, angle=angle_deg + tang)
-        cv.ellipse(draw, tx, ty, rx * size, ry * size,
-                   fill=body_col, angle=angle_deg + tang)
-
-
-def draw_soil_spill(cv, rng):
-    """Spilled rich dark potting soil radiating out of the overturned pot mouth."""
-    layer = cv.new_layer()
-    d = ImageDraw.Draw(layer)
-
-    cv.poly(d, organic_blob_pts(760, 822, 238, 86, wobble=0.11, seed=1.1), fill=PALETTE["soil_deep"])
-    cv.poly(d, organic_blob_pts(645, 838, 128, 52, wobble=0.13, seed=2.7), fill=PALETTE["soil_deep"])
-    cv.poly(d, organic_blob_pts(850, 855, 130, 56, wobble=0.12, seed=4.2), fill=PALETTE["soil_deep"])
-
-    cv.poly(d, organic_blob_pts(748, 814, 188, 60, wobble=0.13, seed=3.4), fill=PALETTE["soil_mid"])
-    cv.poly(d, organic_blob_pts(652, 826, 94, 34, wobble=0.12, seed=0.8), fill=PALETTE["soil_mid"])
-
-    cv.poly(d, organic_blob_pts(695, 800, 88, 22, wobble=0.14, seed=5.1), fill=PALETTE["soil_hi"])
-    cv.poly(d, organic_blob_pts(825, 836, 68, 18, wobble=0.14, seed=1.9), fill=PALETTE["soil_hi"])
-
-    clods = [
-        (560, 840, 11, 7), (594, 878, 9, 6), (632, 896, 11, 6),
-        (706, 910, 14, 8), (790, 922, 16, 9), (898, 912, 13, 8),
-        (960, 876, 17, 10), (988, 824, 12, 8), (940, 902, 9, 6),
-        (586, 796, 9, 6), (648, 888, 7, 5), (748, 916, 9, 6),
-    ]
-    for cx, cy, rx, ry in clods:
-        cv.ellipse(d, cx, cy, rx, ry, fill=PALETTE["soil_deep"], angle=rng.uniform(-25, 25))
-        cv.ellipse(d, cx - rx * 0.2, cy - ry * 0.25, rx * 0.48, ry * 0.42, fill=PALETTE["soil_hi"])
-
-    for _ in range(56):
-        ang = rng.uniform(0, 2 * math.pi)
-        rad = rng.uniform(0.08, 0.90)
-        sx = 758 + math.cos(ang) * 212 * rad
-        sy = 824 + math.sin(ang) * 66 * rad
-        sr = rng.uniform(3.0, 8.0)
-        col = rng.choice([PALETTE["soil_deep"], PALETTE["soil_hi"], PALETTE["soil_speck"]])
-        cv.ellipse(d, sx, sy, sr, sr * 0.65, fill=col, angle=rng.uniform(0, 180))
-
-    cv.composite(layer)
-
-
-def draw_pawprint_trail(cv, rng):
-    """Unmistakable curved trail of dark soil pawprints on the bright cream floor."""
-    # One dusty lighter print pressed directly in the dark spill edge
-    cv.paint_alpha(lambda d: draw_soil_pawprint(
-        cv, d, 650, 854, 28, 165,
-        fill=PALETTE["soil_hi"], edge_fill=PALETTE["soil_mid"]
-    ))
-
-    # Three bold, crisp, well-separated prints arching cleanly across the cream floor
-    # directly toward the cat's muddy right front paw at (~386, 822)
-    trail = [
-        (584, 914, 34, 174, 255),
-        (502, 944, 33, 152, 248),
-        (424, 902, 30, 128, 232),
-    ]
-    for cx, cy, sz, ang, alp in trail:
-        def _stamp(d, cx=cx, cy=cy, sz=sz, ang=ang, alp=alp):
-            draw_soil_pawprint(cv, d, cx, cy, sz, ang,
-                               fill=with_alpha(PALETTE["soil_deep"], alp),
-                               edge_fill=with_alpha(PALETTE["soil_mid"], int(alp * 0.85)))
-        cv.paint_alpha(_stamp)
-
-    # Tiny crumbs trailing off the dirty paw
-    crumbs = cv.new_layer()
-    cd = ImageDraw.Draw(crumbs)
-    for cx, cy, r in [(448, 864, 5.2), (468, 882, 3.8), (542, 900, 4.4),
-                      (408, 860, 5.8), (620, 892, 4.5), (376, 866, 4.0),
-                      (466, 922, 3.6), (544, 946, 3.6)]:
-        cv.ellipse(cd, cx, cy, r, r * 0.72, fill=PALETTE["soil_mid"], angle=rng.uniform(0, 180))
-    cv.composite(crumbs)
-
-
-def draw_cat(cv, rng):
-    """Giant upright orange tabby: proud puffed chest, closed smug eyes, dirty right paw, forehead leaf."""
-    cat_layer = cv.new_layer()
-    d = ImageDraw.Draw(cat_layer)
-
-    # ---- Proud upright curling tail (viewer's left) ----
-    tail_spine = bezier_cubic((164, 792), (62, 756), (48, 568), (122, 506), steps=42)
-    tail_poly = tapered_ribbon_pts(tail_spine, 58, 42, bulge=10)
-    cv.poly(d, tail_poly, fill=PALETTE["orange"])
-    cv.ellipse(d, 122, 506, 22, 22, fill=PALETTE["orange"])
-    # Subtle warm shadow along inner-lower edge of tail
-    for idx in (8, 15, 22, 29, 36):
-        tx, ty = tail_spine[idx]
-        nx = tail_spine[min(len(tail_spine) - 1, idx + 1)][0] - tail_spine[max(0, idx - 1)][0]
-        ny = tail_spine[min(len(tail_spine) - 1, idx + 1)][1] - tail_spine[max(0, idx - 1)][1]
-        ln = math.hypot(nx, ny) or 1.0
-        px, py = -ny / ln, nx / ln
-        cv.stroke(d, [(tx - px * 20, ty - py * 20), (tx + px * 20, ty + py * 20)],
-                  PALETTE["stripe"], 11.5)
-    cv.stroke_closed(d, tapered_ribbon_pts(tail_spine, 59, 43, bulge=10), PALETTE["ink"], 6.6)
-
-    # ---- Plump sitting haunches ----
-    for cx, cy, rx, ry, ang, sh_side in [
-        (204, 756, 108, 110, -8, -1),
-        (430, 760, 104, 106, 10, 1),
-    ]:
-        cv.ellipse(d, cx, cy, rx, ry, fill=PALETTE["orange"], angle=ang)
-        # Solid layered shading (NO alpha bugs!)
-        cv.ellipse(d, cx + sh_side * 16, cy + 16, rx * 0.80, ry * 0.82,
-                   fill=PALETTE["orange_sh"], angle=ang)
-        cv.ellipse(d, cx - sh_side * 9, cy - 12, rx * 0.81, ry * 0.77,
-                   fill=PALETTE["orange"], angle=ang)
-        for off in (-28, 12, 48):
-            cv.stroke(d, [(cx + sh_side * 58, cy + off), (cx + sh_side * 14, cy + off + 7)],
-                      PALETTE["stripe"], 10.5)
-        cv.ellipse(d, cx, cy, rx, ry, outline=PALETTE["ink"], width=6.6, angle=ang)
-
-    # ---- Upright puffed torso (clipped cleanly so right shadow never bleeds!) ----
-    torso_pts = (
-        bezier_quad((176, 822), (168, 558), (214, 424), steps=22)
-        + bezier_quad((214, 424), (318, 384), (426, 428), steps=16)
-        + bezier_quad((426, 428), (476, 560), (464, 822), steps=22)
-        + bezier_quad((464, 822), (320, 858), (176, 822), steps=16)
-    )
-    torso_mask = make_mask(cv.size, lambda m: cv.poly(m, torso_pts, fill=255))
-    cv.poly(d, torso_pts, fill=PALETTE["orange"])
-    # Apply right-side warm shadow clipped cleanly to torso
-    cat_layer = apply_masked_fill(
-        cat_layer, torso_mask,
-        lambda sd: cv.ellipse(sd, 456, 620, 74, 235, fill=with_alpha(PALETTE["orange_sh"], 165))
-    )
-    d = ImageDraw.Draw(cat_layer)
-    # Left sunlit rim glow clipped cleanly
-    cat_layer = apply_masked_fill(
-        cat_layer, torso_mask,
-        lambda sd: cv.ellipse(sd, 192, 575, 42, 165, fill=with_alpha(PALETTE["orange_hi"], 120))
-    )
-    d = ImageDraw.Draw(cat_layer)
-    cv.stroke_closed(d, torso_pts, PALETTE["ink"], 6.8)
-
-    # ---- Fluffy puffed cream chest ruff ----
-    chest_pts = (
-        bezier_cubic((216, 462), (192, 548), (208, 650), (236, 704), steps=22)
-        + bezier_quad((236, 704), (322, 762), (408, 704), steps=18)
-        + bezier_cubic((408, 704), (436, 646), (452, 544), (424, 460), steps=22)
-        + bezier_quad((424, 460), (322, 488), (216, 462), steps=16)
-    )
-    cv.poly(d, chest_pts, fill=PALETTE["cream"])
-    # Soft warm shadow directly beneath the lifted chin
-    chest_mask = make_mask(cv.size, lambda m: cv.poly(m, chest_pts, fill=255))
-    cat_layer = apply_masked_fill(
-        cat_layer, chest_mask,
-        lambda sd: cv.ellipse(sd, 322, 464, 108, 52, fill=PALETTE["cream_sh"])
-    )
-    d = ImageDraw.Draw(cat_layer)
-    # Subtle puffed lower chest shading curves
-    cv.stroke(d, bezier_quad((238, 560), (266, 598), (306, 582), 14), PALETTE["cream_sh"], 6.0)
-    cv.stroke(d, bezier_quad((406, 558), (378, 596), (338, 580), 14), PALETTE["cream_sh"], 6.0)
-    cv.stroke(d, bezier_quad((286, 616), (322, 640), (358, 614), 14), PALETTE["cream_sh"], 5.8)
-
-    # ---- Soft organic parallel front legs (emerging seamlessly from shoulders!) ----
-    def draw_front_leg(cx_top, cx_bot, is_dirty):
-        left_edge = bezier_cubic(
-            (cx_top - 36, 584), (cx_top - 42, 640), (cx_bot - 36, 735), (cx_bot - 36, 800), steps=20
-        )
-        right_edge = bezier_cubic(
-            (cx_top + 36, 584), (cx_top + 42, 640), (cx_bot + 36, 735), (cx_bot + 36, 800), steps=20
-        )
-        leg_poly = left_edge + list(reversed(right_edge))
-        cv.poly(d, leg_poly, fill=PALETTE["orange"])
-
-        # Cute rounded tabby stripes curving softly along outer side of each leg
-        s_dir = -1 if not is_dirty else 1
-        for sy in (644, 686, 728):
-            ex = cx_bot + s_dir * 34
-            ix = cx_bot + s_dir * 4
-            cv.stroke(d, [(ex, sy), (ix, sy + 5)], PALETTE["stripe"], 9.5)
-
-        # Open shoulder edge — only ink the sides so the legs feel smoothly attached to chest!
-        cv.stroke(d, left_edge[2:], PALETTE["ink"], 6.2)
-        cv.stroke(d, right_edge[2:], PALETTE["ink"], 6.2)
-
-        # Soft cream chest fluff tuft overlapping the top of each leg seamlessly!
-        cv.ellipse(d, cx_top, 594, 44, 24, fill=PALETTE["cream"])
-        tuft_pts = [
-            (cx_top - 40, 596), (cx_top - 16, 612), (cx_top + 4, 599),
-            (cx_top + 22, 612), (cx_top + 42, 596),
+    def draw_line(
+        self,
+        x0: float,
+        y0: float,
+        x1: float,
+        y1: float,
+        width: float,
+        color: Color,
+        alpha: float = 1.0,
+    ) -> None:
+        r = width * 0.5
+        if r <= 0.0:
+            return
+        dx = x1 - x0
+        dy = y1 - y0
+        length = math.hypot(dx, dy)
+        if length < 1e-5:
+            self.fill_circle(x0, y0, r, color, alpha)
+            return
+        nx = -dy / length * r
+        ny = dx / length * r
+        quad = [
+            (x0 + nx, y0 + ny),
+            (x1 + nx, y1 + ny),
+            (x1 - nx, y1 - ny),
+            (x0 - nx, y0 - ny),
         ]
-        cv.stroke(d, tuft_pts, PALETTE["cream"], 18.0)
-        cv.stroke(d, tuft_pts, PALETTE["cream_sh"], 5.2)
+        self.fill_polygon(quad, color, alpha)
+        self.fill_circle(x0, y0, r, color, alpha)
+        self.fill_circle(x1, y1, r, color, alpha)
 
-        if not is_dirty:
-            # SPOTLESS BRIGHT CREAM PAW (hilarious contrast next to dirty paw!)
-            cv.ellipse(d, cx_bot, 818, 46, 35, fill=PALETTE["cream"], outline=PALETTE["ink"], width=6.6)
-            # Soft warm underside shadow on paw
-            cv.ellipse(d, cx_bot, 834, 34, 14, fill=PALETTE["cream_sh"])
-            # Short cute curved toe-divider lines from bottom edge!
-            cv.stroke(d, [(cx_bot - 16, 822), (cx_bot - 19, 850)], PALETTE["ink"], 5.2)
-            cv.stroke(d, [(cx_bot + 16, 822), (cx_bot + 19, 850)], PALETTE["ink"], 5.2)
-            cv.stroke(d, [(cx_bot, 825), (cx_bot, 852)], PALETTE["ink"], 5.0)
-        else:
-            # DIRTY MUD-CAKED PAW (the smoking gun!)
-            # Organic dripping mud climbing up the orange ankle!
-            mud_cuff = (
-                [(cx_bot - 39, 810)]
-                + bezier_quad((cx_bot - 39, 756), (cx_bot - 22, 728), (cx_bot - 14, 760), 12)
-                + bezier_quad((cx_bot - 14, 760), (cx_bot + 2, 712), (cx_bot + 16, 756), 12)
-                + bezier_quad((cx_bot + 16, 756), (cx_bot + 30, 734), (cx_bot + 40, 764), 12)
-                + [(cx_bot + 40, 810)]
+    def draw_polyline(
+        self,
+        points: Sequence[Point],
+        width: float,
+        color: Color,
+        alpha: float = 1.0,
+        closed: bool = False,
+    ) -> None:
+        n = len(points)
+        if n == 0:
+            return
+        if n == 1:
+            self.fill_circle(points[0][0], points[0][1], width * 0.5, color, alpha)
+            return
+        count = n if closed else n - 1
+        r = width * 0.5
+        for i in range(count):
+            p0 = points[i]
+            p1 = points[(i + 1) % n]
+            dx = p1[0] - p0[0]
+            dy = p1[1] - p0[1]
+            length = math.hypot(dx, dy)
+            if length < 1e-5:
+                continue
+            nx = -dy / length * r
+            ny = dx / length * r
+            self.fill_polygon(
+                [
+                    (p0[0] + nx, p0[1] + ny),
+                    (p1[0] + nx, p1[1] + ny),
+                    (p1[0] - nx, p1[1] - ny),
+                    (p0[0] - nx, p0[1] - ny),
+                ],
+                color,
+                alpha,
             )
-            cv.poly(d, mud_cuff, fill=PALETTE["soil_mid"])
-            cv.stroke(d, mud_cuff[1:-1], PALETTE["ink"], 4.8)
+            self.fill_circle(p0[0], p0[1], r, color, alpha)
+        if not closed:
+            self.fill_circle(points[-1][0], points[-1][1], r, color, alpha)
 
-            # Plump soil-coated paw
-            cv.ellipse(d, cx_bot, 818, 49, 37, fill=PALETTE["soil_deep"], outline=PALETTE["ink"], width=6.6)
-            cv.ellipse(d, cx_bot - 6, 804, 28, 15, fill=PALETTE["soil_mid"])
-            # Chunky wet soil clods clinging around paw rim
-            for mx, my, rx, ry in [
-                (cx_bot - 32, 788, 11, 7),
-                (cx_bot + 20, 780, 10, 7),
-                (cx_bot + 38, 808, 9, 6),
-                (cx_bot - 40, 818, 8, 6),
-                (cx_bot + 8, 764, 7, 5),
-            ]:
-                cv.ellipse(d, mx, my, rx, ry, fill=PALETTE["soil_deep"])
-                cv.ellipse(d, mx - 2, my - 2, rx * 0.45, ry * 0.42, fill=PALETTE["soil_hi"])
-            # Short highlighted toe dividers so toes stay readable inside the mud
-            cv.stroke(d, [(cx_bot - 17, 822), (cx_bot - 20, 851)], PALETTE["soil_hi"], 5.4)
-            cv.stroke(d, [(cx_bot + 17, 822), (cx_bot + 20, 851)], PALETTE["soil_hi"], 5.4)
-            cv.stroke(d, [(cx_bot, 825), (cx_bot, 853)], PALETTE["soil_hi"], 5.2)
+    def stroke_polygon(
+        self,
+        points: Sequence[Point],
+        width: float,
+        color: Color,
+        alpha: float = 1.0,
+    ) -> None:
+        self.draw_polyline(points, width, color, alpha=alpha, closed=True)
 
-    draw_front_leg(264, 262, is_dirty=False)
-    draw_front_leg(378, 382, is_dirty=True)
+    def stroke_ellipse(
+        self,
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        width: float,
+        color: Color,
+        alpha: float = 1.0,
+        angle: float = 0.0,
+        steps: int = 56,
+    ) -> None:
+        pts = ellipse_points(cx, cy, rx, ry, angle=angle, steps=steps)
+        self.draw_polyline(pts, width, color, alpha=alpha, closed=True)
 
-    # ---- Head (tilted proudly upward!) ----
-    # Slightly softened ears
-    left_ear = (
-        bezier_quad((160, 276), (154, 146), (170, 96), 14)
-        + bezier_quad((170, 96), (222, 128), (288, 184), 14)
+    def draw_bezier(
+        self,
+        p0: Point,
+        p1: Point,
+        p2: Point,
+        p3: Point,
+        width: float,
+        color: Color,
+        alpha: float = 1.0,
+        steps: int = 24,
+    ) -> None:
+        pts = sample_bezier(p0, p1, p2, p3, steps=steps)
+        self.draw_polyline(pts, width, color, alpha=alpha, closed=False)
+
+    def draw_outlined_polygon(
+        self,
+        points: Sequence[Point],
+        fill: Color,
+        outline: Color = INK,
+        stroke_w: float = 6.0,
+    ) -> None:
+        self.fill_polygon(points, fill)
+        if stroke_w > 0.0:
+            self.stroke_polygon(points, stroke_w, outline)
+
+    def draw_outlined_ellipse(
+        self,
+        cx: float,
+        cy: float,
+        rx: float,
+        ry: float,
+        fill: Color,
+        outline: Color = INK,
+        stroke_w: float = 6.0,
+        angle: float = 0.0,
+    ) -> None:
+        self.fill_ellipse(cx, cy, rx, ry, fill, angle=angle)
+        if stroke_w > 0.0:
+            self.stroke_ellipse(cx, cy, rx, ry, stroke_w, outline, angle=angle)
+
+    def downsample_2x(self) -> bytearray:
+        """Box-filter 2x2 downsample to logical RGB bytearray."""
+        if self.scale != 2:
+            raise ValueError("downsample_2x expects scale == 2")
+        out_w = self.logical_w
+        out_h = self.logical_h
+        src = self.buf
+        stride = self.stride
+        out = bytearray(out_w * out_h * 3)
+        dst_idx = 0
+        for y in range(out_h):
+            row0 = y * 2 * stride
+            row1 = row0 + stride
+            i0 = row0
+            i1 = row1
+            for _ in range(out_w):
+                out[dst_idx] = (
+                    src[i0] + src[i0 + 3] + src[i1] + src[i1 + 3] + 2
+                ) >> 2
+                out[dst_idx + 1] = (
+                    src[i0 + 1] + src[i0 + 4] + src[i1 + 1] + src[i1 + 4] + 2
+                ) >> 2
+                out[dst_idx + 2] = (
+                    src[i0 + 2] + src[i0 + 5] + src[i1 + 2] + src[i1 + 5] + 2
+                ) >> 2
+                dst_idx += 3
+                i0 += 6
+                i1 += 6
+        return out
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python PNG encoder
+# ---------------------------------------------------------------------------
+
+def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def encode_png_rgb(rgb: bytes | bytearray, width: int, height: int) -> bytes:
+    """Encode packed RGB24 scanlines into a valid PNG byte stream."""
+    expected = width * height * 3
+    if len(rgb) != expected:
+        raise ValueError(f"Expected {expected} RGB bytes, got {len(rgb)}")
+
+    stride = width * 3
+    raw = bytearray((stride + 1) * height)
+    dst = 0
+    for y in range(height):
+        raw[dst] = 0  # Filter type 0 (None)
+        src_off = y * stride
+        raw[dst + 1 : dst + 1 + stride] = rgb[src_off : src_off + stride]
+        dst += stride + 1
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", ihdr)
+        + _png_chunk(b"IDAT", idat)
+        + _png_chunk(b"IEND", b"")
     )
-    right_ear = (
-        bezier_quad((484, 270), (482, 140), (466, 90), 14)
-        + bezier_quad((466, 90), (414, 124), (350, 182), 14)
-    )
-    cv.poly(d, left_ear, fill=PALETTE["orange"], outline=PALETTE["ink"], width=6.8)
-    cv.poly(d, right_ear, fill=PALETTE["orange"], outline=PALETTE["ink"], width=6.8)
-    # Inner pink ears + soft cream tufts
-    cv.poly(d, [(186, 238), (186, 134), (258, 192)], fill=PALETTE["pink"])
-    cv.poly(d, [(456, 232), (448, 130), (382, 190)], fill=PALETTE["pink"])
-    cv.poly(d, [(190, 242), (218, 212), (242, 236)], fill=PALETTE["cream"])
-    cv.poly(d, [(452, 236), (424, 206), (400, 232)], fill=PALETTE["cream"])
 
-    # Main head silhouette
-    head_cx, head_cy = 322, 326
-    head_pts = ellipse_pts(head_cx, head_cy, 198, 162, angle_deg=-2, steps=80)
-    head_mask = make_mask(cv.size, lambda m: cv.poly(m, head_pts, fill=255))
-    cv.poly(d, head_pts, fill=PALETTE["orange"])
 
-    # Clipped sunlit forehead glow & subtle warm cheek underside shadow (PURE ORANGE TONES!)
-    cat_layer = apply_masked_fill(
-        cat_layer, head_mask,
-        lambda sd: cv.ellipse(sd, head_cx - 28, head_cy - 54, 128, 66,
-                              fill=with_alpha(PALETTE["orange_hi"], 145), angle=-4)
-    )
-    cat_layer = apply_masked_fill(
-        cat_layer, head_mask,
-        lambda sd: cv.ellipse(sd, head_cx + 26, head_cy + 104, 168, 64,
-                              fill=with_alpha(PALETTE["orange_sh"], 115), angle=-2)
-    )
-    d = ImageDraw.Draw(cat_layer)
+def resolve_output_path() -> str:
+    """Choose writable output path per competition contract."""
+    candidates: List[str] = [DEFAULT_OUTPUT_PATH]
+    env_dir = os.environ.get(ENV_OUTPUT_DIR, "").strip()
+    if env_dir:
+        candidates.append(os.path.join(env_dir, OUTPUT_FILENAME))
+    candidates.append(os.path.abspath(OUTPUT_FILENAME))
 
-    # Cream raised muzzle & proud chin puff
-    cv.ellipse(d, head_cx + 2, 396, 112, 78, fill=PALETTE["cream"], angle=-2)
-    cv.ellipse(d, head_cx + 2, 424, 88, 52, fill=PALETTE["cream_sh"], angle=-2)
-    cv.ellipse(d, head_cx + 2, 404, 92, 54, fill=PALETTE["cream"], angle=-2)
+    for path in candidates:
+        parent = os.path.dirname(path) or "."
+        try:
+            os.makedirs(parent, exist_ok=True)
+            if os.access(parent, os.W_OK):
+                return path
+        except OSError:
+            continue
+    return os.path.abspath(OUTPUT_FILENAME)
 
-    # Soft rosy alpha-blended blush ovals on cheeks (properly composited!)
-    cat_layer = apply_masked_fill(
-        cat_layer, head_mask,
-        lambda sd: (
-            cv.ellipse(sd, 196, 356, 36, 20, fill=with_alpha(PALETTE["pink_soft"], 165), angle=-4),
-            cv.ellipse(sd, 448, 350, 36, 20, fill=with_alpha(PALETTE["pink_soft"], 165), angle=2),
-        )
-    )
-    d = ImageDraw.Draw(cat_layer)
 
-    # Classic tabby forehead M-stripes + cheek stripes
-    cv.stroke(d, [(282, 180), (292, 228)], PALETTE["stripe"], 12.0)
-    cv.stroke(d, [(320, 174), (320, 238)], PALETTE["stripe"], 13.5)
-    cv.stroke(d, [(358, 180), (348, 226)], PALETTE["stripe"], 12.0)
-    for y_off in (298, 334):
-        cv.stroke(d, [(142, y_off), (186, y_off + 10)], PALETTE["stripe"], 10.5)
-        cv.stroke(d, [(500, y_off - 4), (456, y_off + 8)], PALETTE["stripe"], 10.5)
+# ---------------------------------------------------------------------------
+# Scene drawing helpers (logical 1024 x 1024 coordinates)
+# ---------------------------------------------------------------------------
 
-    # Crisp outer ink contour around head
-    cv.stroke_closed(d, head_pts, PALETTE["ink"], 7.2)
+def draw_background(c: Canvas) -> None:
+    """Deep teal wall (~61%), crisp baseboard, warm sunlit cream floor."""
+    # Smooth vertical teal gradient with zero harsh ellipse banding
+    c.fill_vertical_gradient(0, 586, WALL_TEAL_TOP, WALL_TEAL_LOW)
 
-    # ---- Proud smug closed eyes & raised eyebrows ----
-    l_eye = bezier_cubic((196, 294), (224, 338), (272, 336), (296, 292), steps=28)
-    r_eye = bezier_cubic((350, 290), (374, 334), (422, 332), (448, 288), steps=28)
-    cv.stroke(d, l_eye, PALETTE["ink"], 11.8)
-    cv.stroke(d, r_eye, PALETTE["ink"], 11.8)
-    # Jaunty smug upturned corner flicks
-    cv.stroke(d, [(198, 294), (184, 278)], PALETTE["ink"], 7.6)
-    cv.stroke(d, [(446, 288), (460, 272)], PALETTE["ink"], 7.6)
+    # Smooth diagonal sunlight wash across the wall (fast single polygon)
+    wash_poly = [(-40.0, 0.0), (540.0, 0.0), (930.0, 582.0), (140.0, 582.0)]
+    c.fill_polygon(wash_poly, WALL_LIGHT_WASH, alpha=0.085)
+    soft_ray = [(160.0, 0.0), (430.0, 0.0), (760.0, 582.0), (340.0, 582.0)]
+    c.fill_polygon(soft_ray, WALL_LIGHT_WASH, alpha=0.045)
 
-    # Raised proud eyebrows
-    cv.stroke(d, bezier_quad((198, 250), (242, 218), (286, 244), 20), PALETTE["stripe"], 9.5)
-    cv.stroke(d, bezier_quad((358, 242), (402, 212), (446, 240), 20), PALETTE["stripe"], 9.5)
+    # Baseboard molding separating wall and floor
+    c.fill_rect(0, 582, 1024, 597, BASEBOARD_LIGHT)
+    c.fill_rect(0, 597, 1024, 624, BASEBOARD_MAIN)
+    c.fill_rect(0, 624, 1024, 634, BASEBOARD_SHADE)
+    c.draw_line(0, 582, 1024, 582, 4.5, INK)
+    c.draw_line(0, 598, 1024, 598, 2.5, BASEBOARD_SHADE)
+    c.draw_line(0, 634, 1024, 634, 5.0, INK)
 
-    # ---- High pink nose & deliciously smug asymmetric smirk ----
-    nose_pts = bezier_quad((300, 338), (324, 330), (348, 338), steps=12) + [(324, 364)]
-    cv.poly(d, nose_pts, fill=PALETTE["pink"], outline=PALETTE["ink"], width=5.0)
-    cv.ellipse(d, 316, 342, 6.5, 4.0, fill=PALETTE["white"])
+    # Warm cream floor
+    c.fill_vertical_gradient(634, 1024, FLOOR_CREAM, FLOOR_CREAM_ALT)
 
-    # Asymmetric satisfied smirk (viewer-right lifts wickedly high!)
-    cv.stroke(d, [(324, 364), (324, 390)], PALETTE["ink"], 6.2)
-    cv.stroke(d, bezier_quad((324, 390), (298, 408), (270, 386), 20), PALETTE["ink"], 6.8)
-    cv.stroke(d, bezier_cubic((324, 390), (350, 410), (382, 402), (398, 368), 22), PALETTE["ink"], 6.8)
-    cv.stroke(d, [(393, 362), (404, 369)], PALETTE["ink"], 5.2)
+    # Soft sunlit floor patch aligned with the wall daylight wash
+    sun_poly = [(120, 634), (580, 634), (960, 1024), (210, 1024)]
+    c.fill_polygon(sun_poly, FLOOR_CREAM_WARM, alpha=0.38)
 
-    # Proud white whiskers fanning wide with subtle warm shadow contour
-    whiskers = [
-        ((232, 356), (144, 334), (82, 338)),
-        ((230, 376), (140, 378), (76, 394)),
-        ((234, 396), (154, 416), (104, 438)),
-        ((416, 350), (506, 326), (566, 330)),
-        ((418, 370), (510, 370), (572, 386)),
-        ((414, 390), (498, 408), (548, 430)),
+    # Crisp baseboard contact shadow strip along top edge of floor
+    c.fill_rect(0, 634, 1024, 646, SHADOW_FLOOR, alpha=0.42)
+
+    # Clean perspective floorboard seams
+    vanish_x, vanish_y = 512.0, -45.0
+    for bottom_x in (-110, 150, 405, 660, 915, 1170):
+        t = (634.0 - vanish_y) / (1024.0 - vanish_y)
+        top_x = vanish_x + (bottom_x - vanish_x) * t
+        c.draw_line(top_x, 635, bottom_x, 1024, 2.8, FLOOR_SEAM, alpha=0.50)
+
+    # Subtle horizontal plank joints for grounded scale
+    joints = [
+        (0, 744, 215, 744),
+        (560, 774, 815, 774),
+        (175, 892, 468, 892),
+        (695, 922, 995, 922),
     ]
-    for p0, p1, p2 in whiskers:
-        wpts = bezier_quad(p0, p1, p2, steps=18)
-        cv.stroke(d, wpts, with_alpha(PALETTE["ink"], 85), 8.2)
-        cv.stroke(d, wpts, PALETTE["white"], 5.0)
-
-    # Tiny whisker pad freckles
-    for wx, wy in [(262, 368), (272, 380), (252, 382), (384, 364), (374, 376), (396, 378)]:
-        cv.ellipse(d, wx, wy, 2.5, 2.5, fill=PALETTE["stripe"])
-
-    cv.composite(cat_layer)
-
-    # ---- THE INCRIMINATING GREEN LEAF STUCK ON THE FOREHEAD ----
-    # Properly alpha-composited soft contact shadow under the leaf
-    cv.paint_alpha(lambda sd: draw_leaf(
-        cv, sd, 344, 198, 138, 66, -24,
-        color_light=with_alpha(PALETTE["shadow"], 68),
-        color_dark=with_alpha(PALETTE["shadow"], 68),
-        curve=0.18, outline_w=0.0, shadow_only=True
-    ))
-
-    def draw_forehead_leaf(ld):
-        # Little smudge of dark potting soil holding the stem onto the forehead!
-        cv.ellipse(ld, 338, 194, 16, 10, fill=PALETTE["soil_mid"], angle=-18)
-        cv.ellipse(ld, 330, 200, 7, 5, fill=PALETTE["soil_deep"])
-        draw_leaf(cv, ld, 340, 190, 144, 68, -26,
-                  color_light=PALETTE["green_hi"],
-                  color_dark=PALETTE["green"],
-                  vein_color=PALETTE["green_sh"],
-                  curve=0.18, outline_w=5.4, stem_len=24.0)
-        # Tiny soil speck sitting right on the green leaf!
-        cv.ellipse(ld, 396, 166, 6.0, 4.2, fill=PALETTE["soil_deep"], angle=15)
-
-    cv.paint_alpha(draw_forehead_leaf)
+    for x0, y0, x1, y1 in joints:
+        c.draw_line(x0, y0, x1, y1, 2.5, FLOOR_GRAIN, alpha=0.68)
 
 
-def draw_pot_and_plant(cv, rng):
-    """Overturned terracotta flowerpot at front right with stems pouring out of the mouth."""
-    # Back sprawling plant stems/leaves emerging cleanly from INSIDE the pot mouth (~662, 668)
-    back = cv.new_layer()
-    bd = ImageDraw.Draw(back)
+def draw_shadows(c: Canvas) -> None:
+    """Grounded soft shadows under pot, spilled soil, shards, and cat."""
+    c.fill_ellipse(196, 720, 134, 34, SHADOW_FLOOR, alpha=0.62, angle=0.05)
+    c.fill_ellipse(412, 770, 186, 56, SHADOW_FLOOR, alpha=0.52, angle=0.04)
+    c.fill_ellipse(252, 796, 30, 9, SHADOW_FLOOR, alpha=0.46, angle=-0.12)
+    c.fill_ellipse(736, 822, 166, 46, SHADOW_FLOOR, alpha=0.72)
+    c.fill_ellipse(646, 842, 92, 26, SHADOW_FLOOR, alpha=0.62)
+    c.fill_ellipse(866, 804, 64, 20, SHADOW_FLOOR, alpha=0.52, angle=-0.18)
 
+
+def draw_pot(c: Canvas) -> None:
+    """Overturned terracotta flowerpot lying on its side with seamless rim."""
+    # Main tapered cylinder body flaring smoothly toward the mouth on the right
+    body = sample_bezier((76, 594), (56, 628), (56, 672), (82, 704), steps=16)
+    body += sample_bezier((82, 704), (138, 720), (194, 730), (242, 738), steps=10)
+    body += [(268, 534)]
+    body += sample_bezier((268, 534), (206, 554), (138, 574), (76, 594), steps=10)
+    c.draw_outlined_polygon(body, POT_MAIN, INK, 6.5)
+
+    # Shaded lower belly band following cylinder taper
+    belly = [
+        (74, 666),
+        (246, 702),
+        (242, 738),
+        (82, 704),
+    ]
+    c.fill_polygon(belly, POT_DARK, alpha=0.88)
+
+    # Warm sunlit upper highlight band
+    top_band = [
+        (82, 596),
+        (262, 548),
+        (256, 586),
+        (72, 626),
+    ]
+    c.fill_polygon(top_band, POT_LIGHT, alpha=0.92)
+    c.draw_line(106, 608, 240, 572, 9.0, POT_HIGHLIGHT, alpha=0.72)
+
+    # Soft inner cylinder groove shadow behind the rolled collar lip
+    c.draw_line(240, 548, 222, 734, 8.0, POT_DARK, alpha=0.55)
+    c.stroke_polygon(body, 6.5, INK)
+
+    # Rolled collar rim wrapping seamlessly around the mouth
+    rim_cx, rim_cy = 278.0, 636.0
+    rim_rx, rim_ry = 58.0, 110.0
+    rim_angle = 0.12
+
+    collar_back = sample_bezier((244, 536), (258, 528), (274, 526), (290, 528), steps=8)
+    collar_back += sample_bezier((290, 528), (282, 636), (276, 690), (268, 742), steps=12)
+    collar_back += sample_bezier((268, 742), (252, 746), (236, 744), (226, 738), steps=8)
+    collar_back += sample_bezier((226, 738), (232, 636), (238, 582), (244, 536), steps=12)
+    c.draw_outlined_polygon(collar_back, POT_RIM_MAIN, INK, 6.5)
+
+    # Collar top highlight & bottom shade
+    c.fill_polygon([(244, 536), (286, 532), (282, 574), (240, 576)], POT_LIGHT, alpha=0.9)
+    c.fill_polygon([(228, 692), (272, 696), (266, 740), (226, 736)], POT_RIM_SHADE, alpha=0.95)
+    c.stroke_polygon(collar_back, 6.5, INK)
+
+    # Front rim face ellipse
+    c.draw_outlined_ellipse(
+        rim_cx, rim_cy, rim_rx, rim_ry, POT_RIM_MAIN, INK, 6.5, rim_angle
+    )
+    # Bright specular highlight along upper rim lip
+    c.fill_ellipse(
+        rim_cx - 4,
+        rim_cy - 68,
+        28,
+        18,
+        POT_HIGHLIGHT,
+        alpha=0.62,
+        angle=rim_angle - 0.15,
+    )
+
+    # Dark hollow mouth interior facing right-and-forward
+    c.draw_outlined_ellipse(
+        rim_cx + 5, rim_cy + 1, 41.0, 90.0, POT_INTERIOR, INK, 5.5, rim_angle
+    )
+    c.fill_ellipse(
+        rim_cx - 3, rim_cy - 4, 29.0, 78.0, POT_INTERIOR_DEEP, angle=rim_angle
+    )
+
+    # Subtle soil lining along lower lip of the hollow interior
+    c.fill_ellipse(rim_cx + 12, rim_cy + 58, 28, 24, SOIL_DEEP, angle=rim_angle)
+
+    # Two crisp broken terracotta shards lying cleanly on the cream floor
+    shard1 = [(228, 782), (262, 766), (282, 784), (254, 798), (226, 794)]
+    c.draw_outlined_polygon(shard1, POT_MAIN, INK, 4.5)
+    c.fill_polygon([(236, 782), (260, 771), (268, 779), (242, 788)], POT_LIGHT)
+    c.stroke_polygon(shard1, 4.5, INK)
+
+    shard2 = [(186, 770), (208, 764), (216, 778), (192, 782)]
+    c.draw_outlined_polygon(shard2, POT_RIM_SHADE, INK, 4.0)
+    c.fill_polygon([(190, 770), (206, 766), (209, 773), (193, 775)], POT_MAIN)
+    c.stroke_polygon(shard2, 4.0, INK)
+
+
+def _irregular_clump(
+    rng: random.Random, cx: float, cy: float, r: float, squash: float = 0.72
+) -> List[Point]:
+    """Generate a jagged multi-point soil crumb polygon."""
+    pts: List[Point] = []
+    sides = rng.randint(6, 8)
+    base_ang = rng.uniform(0.0, math.pi * 2.0)
+    for i in range(sides):
+        ang = base_ang + (2.0 * math.pi * i) / sides + rng.uniform(-0.18, 0.18)
+        rad = r * rng.uniform(0.76, 1.18)
+        pts.append((cx + math.cos(ang) * rad, cy + math.sin(ang) * rad * squash))
+    return pts
+
+
+def draw_soil(c: Canvas) -> None:
+    """Messy, jagged spilled soil mound fanning out from the pot toward the cat."""
+    rng = random.Random(77)
+
+    # Multi-lobed, crumbly organic spill contour (no smooth oval!)
+    spill_pts: List[Point] = [
+        (256, 670),
+        (278, 646),
+        (308, 650),
+        (334, 636),
+        (366, 652),
+        (398, 648),
+        (424, 668),
+        (456, 676),
+        (478, 698),
+        (514, 706),
+        (534, 728),
+        (560, 738),
+        (552, 756),
+        (568, 772),
+        (540, 786),
+        (516, 792),
+        (492, 804),
+        (458, 798),
+        (430, 812),
+        (398, 802),
+        (368, 812),
+        (338, 796),
+        (304, 792),
+        (282, 772),
+        (264, 754),
+        (254, 722),
+    ]
+    c.draw_outlined_polygon(spill_pts, SOIL_MAIN, INK, 5.5)
+
+    # Secondary lower shadow tier across the front fanned edge
+    front_shadow = [
+        (268, 740),
+        (312, 762),
+        (344, 756),
+        (386, 774),
+        (426, 766),
+        (474, 778),
+        (522, 766),
+        (554, 772),
+        (536, 788),
+        (492, 802),
+        (430, 810),
+        (368, 810),
+        (304, 790),
+    ]
+    c.fill_polygon(front_shadow, SOIL_DEEP, alpha=0.88)
+
+    # Peaked lighter crumbly soil mounds spilling right out of the pot opening
+    mound_a = [
+        (266, 678), (298, 654), (336, 646), (376, 668), (398, 696),
+        (366, 718), (318, 722), (274, 708),
+    ]
+    c.fill_polygon(mound_a, SOIL_LIGHT, alpha=0.82)
+
+    mound_b = [
+        (378, 700), (420, 686), (464, 706), (484, 734),
+        (444, 748), (396, 742),
+    ]
+    c.fill_polygon(mound_b, SOIL_LIGHT, alpha=0.68)
+
+    # Re-stroke outer jagged silhouette cleanly
+    c.stroke_polygon(spill_pts, 5.5, INK)
+
+    # Dark internal crease strokes suggesting tumbled clumps inside the heap
+    creases = [
+        [(306, 712), (344, 732), (382, 726)],
+        [(378, 750), (416, 766), (456, 758)],
+        [(286, 684), (324, 678), (354, 694)],
+    ]
+    for cr in creases:
+        c.draw_polyline(cr, 4.0, SOIL_DEEP, alpha=0.85)
+
+    # Fine soil pebble specks across the mound
+    for _ in range(52):
+        sx = rng.uniform(272, 535)
+        sy = rng.uniform(664, 794)
+        sr = rng.uniform(2.0, 5.0)
+        col = SOIL_SPECK if rng.random() > 0.42 else SOIL_DEEP
+        c.fill_polygon(_irregular_clump(rng, sx, sy, sr, 0.78), col, alpha=0.90)
+
+    # Irregular chunky scattered soil clumps fanning toward the cat
+    clump_specs = [
+        (578, 736, 13.5),
+        (596, 766, 11.0),
+        (556, 804, 15.0),
+        (522, 822, 10.5),
+        (482, 828, 12.0),
+        (414, 832, 11.5),
+        (352, 824, 10.0),
+        (308, 814, 13.0),
+        (572, 698, 8.5),
+        (548, 712, 9.0),
+        (506, 696, 8.0),
+        (594, 794, 7.5),
+    ]
+    for cx, cy, rad in clump_specs:
+        poly = _irregular_clump(rng, cx, cy, rad, squash=0.72)
+        c.draw_outlined_polygon(poly, SOIL_MAIN, INK, 3.8)
+        c.fill_ellipse(cx - rad * 0.2, cy - rad * 0.16, rad * 0.36, rad * 0.24, SOIL_LIGHT)
+
+    # Tiny loose dirt crumbs fanned near the cat's muddy front paws
+    for fx, fy, fr in [(606, 820, 4.2), (618, 846, 3.6), (764, 832, 4.0), (778, 818, 3.2)]:
+        c.fill_polygon(_irregular_clump(rng, fx, fy, fr, 0.76), SOIL_MAIN)
+
+
+def _draw_styled_leaf(
+    c: Canvas,
+    base_x: float,
+    base_y: float,
+    length: float,
+    width: float,
+    angle: float,
+    bend: float = 0.0,
+    stroke_w: float = 5.0,
+    flip_highlight: bool = False,
+) -> None:
+    """Draw a bold outlined cartoon leaf with highlight lobe and center vein."""
+    local = make_leaf_polygon(length, width, bend=bend, steps=16)
+    world = transform_points(local, tx=base_x, ty=base_y, angle=angle)
+    c.draw_outlined_polygon(world, LEAF_MAIN, INK, stroke_w)
+
+    hl_side = -1.0 if not flip_highlight else 1.0
+    hl_local = sample_bezier(
+        (length * 0.10, hl_side * 1.0),
+        (length * 0.32, hl_side * width * 0.65 + bend * 0.35),
+        (length * 0.68, hl_side * width * 0.50 + bend * 0.80),
+        (length * 0.90, bend),
+        steps=12,
+    )
+    hl_local += sample_bezier(
+        (length * 0.90, bend),
+        (length * 0.60, bend * 0.65),
+        (length * 0.32, bend * 0.25),
+        (length * 0.10, 0.0),
+        steps=10,
+    )
+    c.fill_polygon(transform_points(hl_local, base_x, base_y, angle), LEAF_LIGHT, alpha=0.82)
+    c.stroke_polygon(world, stroke_w, INK)
+
+    vein = sample_bezier(
+        (length * 0.06, 0.0),
+        (length * 0.38, bend * 0.26),
+        (length * 0.72, bend * 0.76),
+        (length * 0.91, bend),
+        steps=12,
+    )
+    c.draw_polyline(transform_points(vein, base_x, base_y, angle), 3.0, LEAF_VEIN)
+
+
+def draw_plant(c: Canvas) -> None:
+    """Lush uprooted green plant stems and leaves sprawling from inside the pot."""
+    # Curved stems emerging cleanly from inside the dark pot interior
     stems = [
-        # Arching high upper-left (clean gap right of cat's whiskers!)
-        bezier_cubic((666, 646), (650, 536), (628, 462), (612, 418), steps=24),
-        # Arching boldly up-right over the overturned pot body
-        bezier_cubic((672, 636), (696, 520), (754, 466), (808, 452), steps=24),
-        # Reaching right past the rim
-        bezier_cubic((680, 652), (760, 560), (838, 534), (888, 532), steps=24),
+        ((272, 610), (316, 540), (358, 514), (402, 534)),
+        ((278, 626), (344, 588), (408, 578), (466, 612)),
+        ((280, 646), (348, 628), (420, 640), (476, 672)),
     ]
-    for st in stems:
-        cv.stroke(bd, st, PALETTE["ink"], 20.0)
-        cv.stroke(bd, st, PALETTE["green_stem"], 12.0)
+    for p0, p1, p2, p3 in stems:
+        c.draw_bezier(p0, p1, p2, p3, 9.5, INK)
+        c.draw_bezier(p0, p1, p2, p3, 5.2, STEM_GREEN)
 
-    draw_leaf(cv, bd, 612, 420, 132, 64, -118, PALETTE["green_hi"], PALETTE["green"], curve=0.16, outline_w=5.2)
-    draw_leaf(cv, bd, 804, 454, 174, 86, -34, PALETTE["green_hi"], PALETTE["green"], curve=0.16, outline_w=5.4)
-    draw_leaf(cv, bd, 884, 532, 146, 72, 4, PALETTE["green_hi"], PALETTE["green"], curve=0.13, outline_w=5.2)
-    cv.composite(back)
+    # Upper arching leaves
+    _draw_styled_leaf(c, 332, 548, 128, 38, -0.92, bend=16, stroke_w=5.0)
+    _draw_styled_leaf(c, 366, 528, 134, 38, -0.18, bend=-18, stroke_w=5.0, flip_highlight=True)
+    _draw_styled_leaf(c, 316, 594, 118, 34, -1.24, bend=12, stroke_w=5.0)
 
-    # ---- Overturned Terracotta Pot Body ----
-    pot_layer = cv.new_layer()
-    pd = ImageDraw.Draw(pot_layer)
-
-    base_cap = bezier_quad((926, 620), (976, 732), (940, 844), steps=26)
-    pot_silhouette = [(678, 532)] + base_cap + [(660, 816)]
-    pot_mask = make_mask(cv.size, lambda m: cv.poly(m, pot_silhouette, fill=255))
-    cv.poly(pd, pot_silhouette, fill=PALETTE["terra"])
-
-    # Cylindrical warm terracotta shading bands clipped strictly inside pot
-    hi_band = [(678, 532), (928, 622), (942, 682), (674, 608)]
-    sh_band = [(664, 732), (944, 778), (940, 844), (660, 816)]
-    cv.poly(pd, hi_band, fill=PALETTE["terra_hi"])
-    cv.poly(pd, sh_band, fill=PALETTE["terra_sh"])
-
-    # Subtle authentic matte clay speckles (properly alpha-composited!)
-    def draw_clay_specks(sd):
-        for _ in range(34):
-            tx = rng.uniform(705, 922)
-            ty = rng.uniform(585, 805)
-            tr = rng.uniform(2.2, 5.2)
-            col = PALETTE["terra_deep"] if rng.random() < 0.72 else PALETTE["terra_hi"]
-            cv.ellipse(sd, tx, ty, tr, tr * 0.7, fill=with_alpha(col, 85))
-
-    pot_layer = apply_masked_fill(pot_layer, pot_mask, draw_clay_specks)
-    pd = ImageDraw.Draw(pot_layer)
-
-    # Crisp jagged cracks with warm edge highlight for ceramic depth
-    crack1 = [(776, 592), (804, 654), (784, 706), (824, 756)]
-    crack2 = [(804, 654), (858, 678), (878, 718)]
-    cv.stroke(pd, [(x + 3.5, y + 2.0) for x, y in crack1], PALETTE["terra_hi"], 4.0)
-    cv.stroke(pd, crack1, PALETTE["terra_deep"], 6.6)
-    cv.stroke(pd, crack2, PALETTE["terra_deep"], 5.8)
-
-    # Pot body contour
-    cv.stroke_closed(pd, pot_silhouette, PALETTE["ink"], 7.2)
-
-    # Thick classic collar rim around the mouth
-    rim_outer = [(656, 506), (722, 526), (708, 842), (644, 828)]
-    cv.poly(pd, rim_outer, fill=PALETTE["terra"])
-    cv.poly(pd, [(656, 508), (720, 528), (717, 594), (652, 578)], fill=PALETTE["terra_hi"])
-    cv.poly(pd, [(647, 756), (710, 770), (707, 840), (644, 826)], fill=PALETTE["terra_sh"])
-    cv.stroke_closed(pd, rim_outer, PALETTE["ink"], 7.0)
-
-    # Open elliptical mouth facing left-front
-    cv.ellipse(pd, 654, 668, 56, 160, fill=PALETTE["terra_hi"], outline=PALETTE["ink"], width=7.0, angle=4)
-    cv.ellipse(pd, 660, 668, 42, 138, fill=PALETTE["terra_deep"], angle=4)
-
-    # Dark potting soil mound packed inside mouth pouring forward onto spill
-    cv.poly(pd, organic_blob_pts(658, 702, 36, 102, wobble=0.10, seed=6.0), fill=PALETTE["soil_deep"])
-    cv.ellipse(pd, 646, 720, 22, 58, fill=PALETTE["soil_mid"], angle=6)
-    cv.ellipse(pd, 638, 748, 12, 26, fill=PALETTE["soil_hi"], angle=8)
-
-    # Cascading soil ribbon tumbling right over the lower lip
-    cv.poly(pd, organic_blob_pts(638, 814, 62, 34, wobble=0.14, seed=4.5), fill=PALETTE["soil_deep"])
-    cv.ellipse(pd, 626, 804, 34, 14, fill=PALETTE["soil_mid"], angle=12)
-
-    # Hero foreground stems emerging directly from inside the dark soil mouth!
-    # Positioned cleanly RIGHT of the cat's muddy paw so nothing covers the punchline!
-    fg_stem_1 = bezier_cubic((652, 658), (602, 646), (566, 616), (548, 588), steps=22)
-    fg_stem_2 = bezier_cubic((648, 712), (602, 724), (566, 720), (538, 702), steps=20)
-    for st in (fg_stem_1, fg_stem_2):
-        cv.stroke(pd, st, PALETTE["ink"], 19.0)
-        cv.stroke(pd, st, PALETTE["green_stem"], 11.5)
-
-    draw_leaf(cv, pd, 550, 590, 124, 60, -158, PALETTE["green_hi"], PALETTE["green"], curve=0.17, outline_w=5.2)
-    draw_leaf(cv, pd, 542, 702, 118, 56, 174, PALETTE["green_hi"], PALETTE["green"], curve=-0.16, outline_w=5.0)
-
-    # Broken terracotta shard resting prominently on front edge of spill
-    shard_pts = [(840, 876), (898, 852), (918, 894), (860, 900)]
-    cv.poly(pd, shard_pts, fill=PALETTE["terra"], outline=PALETTE["ink"], width=5.6)
-    cv.poly(pd, [(846, 876), (896, 856), (900, 874), (854, 886)], fill=PALETTE["terra_hi"])
-
-    # Fallen leaf lying naturally across the spilled soil in right foreground
-    draw_leaf(cv, pd, 700, 890, 146, 66, 15, PALETTE["green_hi"], PALETTE["green"], curve=-0.16, outline_w=5.2)
-
-    cv.composite(pot_layer)
+    # Mid sprawled leaves extending rightward over the spilled mound
+    _draw_styled_leaf(c, 404, 594, 140, 40, 0.22, bend=16, stroke_w=5.0)
+    _draw_styled_leaf(c, 434, 650, 122, 34, 0.56, bend=-14, stroke_w=5.0, flip_highlight=True)
 
 
-def render_scene():
-    rng = random.Random(20261224)
-    cv = LayerCanvas()
+def _draw_paw_print(
+    c: Canvas, cx: float, cy: float, angle: float, scale: float = 1.0, alpha: float = 0.94
+) -> None:
+    """Single unmistakable feline paw print (main pad + 4 oval toe beans)."""
+    # Subtle soft soil smudge halo
+    pad_world = transform_points(
+        ellipse_points(0, 4 * scale, 15 * scale, 11.5 * scale, steps=20),
+        tx=cx,
+        ty=cy,
+        angle=angle,
+    )
+    c.fill_polygon(pad_world, PAW_PRINT_EDGE, alpha=alpha * 0.42)
 
-    draw_background(cv, rng)
+    # Heart/bean-shaped main pad (3 overlapping lobes for crisp cat-paw read)
+    c.fill_ellipse(cx, cy + 2.0 * scale, 11.8 * scale, 8.8 * scale, PAW_PRINT_DARK, alpha, angle)
+    l1 = rotate_point(cx - 5.8 * scale, cy - 2.0 * scale, cx, cy, angle)
+    l2 = rotate_point(cx + 5.8 * scale, cy - 2.0 * scale, cx, cy, angle)
+    c.fill_circle(l1[0], l1[1], 5.6 * scale, PAW_PRINT_DARK, alpha)
+    c.fill_circle(l2[0], l2[1], 5.6 * scale, PAW_PRINT_DARK, alpha)
 
-    # Soft grounded contact shadows
-    cv.draw_soft_shadow([
-        ("ellipse", (320, 842, 224, 54, 0)),     # giant cat
-        ("ellipse", (796, 838, 198, 58, 4)),     # overturned pot
-        ("ellipse", (752, 862, 246, 48, 0)),     # soil spill
-    ], alpha=66, blur=10.0)
-
-    draw_soil_spill(cv, rng)
-    draw_pawprint_trail(cv, rng)
-    draw_cat(cv, rng)
-    draw_pot_and_plant(cv, rng)
-
-    return cv.export_rgb()
-
-
-def save_output(image):
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-        out_path = os.path.join(out_dir, "entry.png")
-        image.save(out_path, "PNG", optimize=True)
-        return out_path
-    except OSError:
-        fallback = "entry.png"
-        image.save(fallback, "PNG", optimize=True)
-        return fallback
+    # 4 plump toe beans ahead of the main pad (along local -Y)
+    toes = [
+        (-12.2 * scale, -11.0 * scale, 4.8 * scale, 6.2 * scale, -0.38),
+        (-4.2 * scale, -16.4 * scale, 4.9 * scale, 6.6 * scale, -0.10),
+        (4.6 * scale, -16.2 * scale, 4.9 * scale, 6.6 * scale, 0.12),
+        (12.2 * scale, -10.6 * scale, 4.7 * scale, 6.1 * scale, 0.38),
+    ]
+    for lx, ly, rx, ry, lang in toes:
+        wx, wy = rotate_point(cx + lx, cy + ly, cx, cy, angle)
+        c.fill_ellipse(wx, wy, rx, ry, PAW_PRINT_DARK, alpha=alpha, angle=angle + lang)
 
 
-def main():
-    img = render_scene()
-    save_output(img)
+def draw_paw_trail(c: Canvas) -> None:
+    """Clear curving trail of 5 muddy paw prints from spilled dirt to cat."""
+    prints = [
+        (442, 858, 1.32, 0.94, 0.92),
+        (492, 898, 1.24, 0.98, 0.95),
+        (542, 868, 1.18, 1.00, 0.96),
+        (594, 902, 1.12, 1.02, 0.96),
+        (648, 868, 1.06, 0.98, 0.93),
+    ]
+    for px, py, ang, sc, al in prints:
+        _draw_paw_print(c, px, py, ang, scale=sc, alpha=al)
+
+
+def draw_cat_tail(c: Canvas) -> None:
+    """Seamless striped orange tabby tail curling up jauntily with cream tip."""
+    spine = sample_bezier(
+        (812, 768),
+        (932, 772),
+        (962, 636),
+        (902, 548),
+        steps=32,
+    )
+    n = len(spine)
+    upper: List[Point] = []
+    lower: List[Point] = []
+    for i, (x, y) in enumerate(spine):
+        t = i / (n - 1)
+        nx_p, ny_p = spine[min(n - 1, i + 1)]
+        px_p, py_p = spine[max(0, i - 1)]
+        dx = nx_p - px_p
+        dy = ny_p - py_p
+        length = max(1e-5, math.hypot(dx, dy))
+        nx = -dy / length
+        ny = dx / length
+        half_w = lerp(25.0, 18.0, t)
+        upper.append((x + nx * half_w, y + ny * half_w))
+        lower.append((x - nx * half_w, y - ny * half_w))
+
+    # Build a single closed tail polygon including a smooth semicircular tip cap
+    tip_x, tip_y = spine[-1]
+    px_p, py_p = spine[-2]
+    t_ang = math.atan2(tip_y - py_p, tip_x - px_p)
+    tip_r = 18.0
+    tip_cap: List[Point] = []
+    for k in range(1, 12):
+        a = t_ang + math.pi * 0.5 - (math.pi * k) / 12.0
+        tip_cap.append((tip_x + math.cos(a) * tip_r, tip_y + math.sin(a) * tip_r))
+
+    tail_poly = upper + tip_cap + list(reversed(lower))
+    c.draw_outlined_polygon(tail_poly, CAT_ORANGE, INK, 6.5)
+
+    # Tabby stripes wrapped cleanly inside tail band
+    for idx in (5, 10, 15, 20, 25):
+        x, y = spine[idx]
+        nx_p, ny_p = spine[min(n - 1, idx + 1)]
+        px_p, py_p = spine[max(0, idx - 1)]
+        dx = nx_p - px_p
+        dy = ny_p - py_p
+        length = max(1e-5, math.hypot(dx, dy))
+        nx = -dy / length
+        ny = dx / length
+        hw = lerp(21.5, 15.0, idx / (n - 1))
+        c.draw_line(x - nx * hw, y - ny * hw, x + nx * hw, y + ny * hw, 10.5, CAT_STRIPE)
+
+    # Soft cream tail tip seamlessly inside the cap (no inner outline ring!)
+    c.fill_circle(tip_x, tip_y, 13.5, CAT_CREAM)
+    c.fill_ellipse(
+        spine[-3][0], spine[-3][1], 16.0, 13.0, CAT_CREAM, angle=t_ang
+    )
+    # Re-stroke outer tail silhouette crisply on top
+    c.stroke_polygon(tail_poly, 6.5, INK)
+
+
+def draw_cat_body(c: Canvas) -> None:
+    """Proud plump upright cat torso with puffed chest and curved tabby stripes."""
+    # Main cozy pear-shaped sitting silhouette merging haunch seamlessly into torso
+    body = sample_bezier((646, 434), (602, 506), (586, 616), (618, 742), steps=20)
+    body += sample_bezier((618, 742), (636, 808), (708, 828), (788, 818), steps=18)
+    body += sample_bezier((788, 818), (874, 806), (900, 718), (868, 610), steps=20)
+    body += sample_bezier((868, 610), (842, 524), (808, 456), (776, 418), steps=16)
+    c.draw_outlined_polygon(body, CAT_ORANGE, INK, 6.5)
+
+    # Warm shadow crescent along lower-right haunch
+    haunch_shade = sample_bezier((828, 560), (868, 646), (864, 756), (792, 810), steps=16)
+    haunch_shade += sample_bezier((792, 810), (832, 748), (824, 646), (794, 578), steps=14)
+    c.fill_polygon(haunch_shade, CAT_ORANGE_SHADE, alpha=0.42)
+
+    # Bold curved tabby stripes along right back/flank
+    curved_stripes = [
+        ((806, 496), (774, 506), (746, 514), 14.5),
+        ((832, 558), (792, 568), (754, 578), 15.5),
+        ((854, 628), (808, 638), (766, 650), 16.5),
+        ((862, 702), (816, 712), (774, 722), 16.0),
+        ((618, 536), (638, 540), (656, 546), 11.5),
+        ((606, 594), (628, 598), (652, 606), 12.0),
+    ]
+    for p0, p1, p2, w in curved_stripes:
+        c.draw_polyline(sample_quad(p0, p1, p2, steps=12), w, CAT_STRIPE, alpha=0.92)
+
+    # Fluffy scalloped cream chest ruff overlapping shoulders naturally
+    bib = sample_bezier((648, 434), (608, 486), (606, 556), (636, 606), steps=16)
+    bib += [
+        (652, 626),
+        (666, 616),
+        (684, 638),
+        (704, 616),
+        (722, 628),
+    ]
+    bib += sample_bezier((722, 628), (752, 576), (760, 496), (732, 436), steps=16)
+    c.draw_outlined_polygon(bib, CAT_CREAM, INK, 5.5)
+
+    # Soft shadow beneath chin onto cream chest bib
+    c.fill_ellipse(696, 456, 52, 24, CAT_CREAM_SHADE, alpha=0.72, angle=-0.12)
+
+    # Clear dark soil smudges on the proud puffed cream chest (evidence!)
+    c.fill_ellipse(656, 548, 22, 12, SOIL_SMUDGE, alpha=0.84, angle=0.32)
+    c.fill_ellipse(682, 568, 14, 8, SOIL_SMUDGE, alpha=0.72, angle=-0.22)
+    c.fill_ellipse(640, 568, 9, 6, SOIL_LIGHT, alpha=0.70, angle=0.14)
+    c.fill_circle(668, 528, 4.5, SOIL_SMUDGE, alpha=0.74)
+
+    # Re-stroke outer body silhouette crisply
+    c.stroke_polygon(body, 6.5, INK)
+
+
+def draw_cat_paws(c: Canvas) -> None:
+    """Softly tapered front legs melting from chest into soil-caked statue paws."""
+    # Left front leg (viewer left) with gentle curved shoulder-to-wrist taper
+    left_leg = sample_bezier((632, 604), (622, 658), (626, 738), (632, 804), steps=16)
+    left_leg += [(682, 808)]
+    left_leg += sample_bezier((682, 808), (684, 742), (686, 672), (684, 616), steps=16)
+    c.fill_polygon(left_leg, CAT_ORANGE)
+    c.draw_polyline(left_leg[:17], 6.0, INK)
+    c.draw_polyline(left_leg[17:], 5.5, INK)
+
+    # Right front leg (viewer right)
+    right_leg = sample_bezier((684, 616), (684, 672), (684, 742), (686, 808), steps=16)
+    right_leg += [(736, 804)]
+    right_leg += sample_bezier((736, 804), (744, 738), (748, 658), (736, 604), steps=16)
+    c.fill_polygon(right_leg, CAT_ORANGE)
+    c.draw_polyline(right_leg[17:], 6.0, INK)
+
+    # Subtle rounded chest-tuft overlap so top of legs feels soft, NOT boxy!
+    c.fill_ellipse(654, 602, 26, 20, CAT_CREAM)
+    c.fill_ellipse(684, 610, 26, 22, CAT_CREAM)
+    c.fill_ellipse(716, 602, 26, 20, CAT_CREAM)
+    tuft_edge = sample_bezier((632, 606), (650, 628), (664, 618), (684, 636), steps=12)
+    tuft_edge += sample_bezier((684, 636), (706, 616), (722, 628), (740, 606), steps=12)
+    c.draw_polyline(tuft_edge, 5.2, INK)
+
+    # Subtle tabby wrist bands
+    c.draw_line(630, 694, 668, 698, 9.5, CAT_STRIPE, alpha=0.88)
+    c.draw_line(698, 698, 736, 694, 9.5, CAT_STRIPE, alpha=0.88)
+
+    # Plump, neat side-by-side statue paws
+    c.draw_outlined_ellipse(649, 815, 36, 23, CAT_CREAM, INK, 6.0)
+    c.draw_outlined_ellipse(712, 815, 36, 23, CAT_CREAM, INK, 6.0)
+
+    # Heavy dark soil socks/smudges coating front paws (unmistakable guilt!)
+    c.fill_ellipse(646, 816, 31, 18, SOIL_SMUDGE, alpha=0.93, angle=-0.06)
+    c.fill_ellipse(648, 796, 24, 14, SOIL_SMUDGE, alpha=0.78, angle=0.10)
+    c.fill_ellipse(642, 774, 12, 9, SOIL_SMUDGE, alpha=0.62, angle=-0.2)
+    c.fill_ellipse(712, 816, 29, 17, SOIL_SMUDGE, alpha=0.86, angle=0.05)
+    c.fill_ellipse(706, 798, 19, 11, SOIL_SMUDGE, alpha=0.66, angle=-0.12)
+
+    # Tiny soil flecks scattered up both ankles
+    for sx, sy, sr in [(634, 756, 5.0), (656, 766, 4.6), (696, 770, 4.8), (724, 760, 4.2)]:
+        c.fill_circle(sx, sy, sr, SOIL_SMUDGE, alpha=0.80)
+
+    # Crisp re-stroke on paws and plump toe dividers
+    c.stroke_ellipse(649, 815, 36, 23, 6.0, INK)
+    c.stroke_ellipse(712, 815, 36, 23, 6.0, INK)
+    c.draw_line(636, 812, 636, 834, 4.2, INK)
+    c.draw_line(656, 814, 656, 836, 4.2, INK)
+    c.draw_line(699, 812, 699, 834, 4.2, INK)
+    c.draw_line(719, 814, 719, 836, 4.2, INK)
+
+
+def draw_cat_head_and_face(c: Canvas) -> None:
+    """Proud lifted cat head with fluffy cheeks and ultra-smug sideways glance."""
+    hx, hy = 708.0, 344.0
+    tilt = -0.14  # Chin lifted high, pretending nothing happened
+
+    # Upright pointed ears with slight natural curve
+    left_ear = transform_points(
+        sample_bezier((-96, -34), (-112, -98), (-116, -148), (-108, -168), steps=10)
+        + sample_bezier((-108, -168), (-82, -150), (-48, -122), (-22, -98), steps=10),
+        tx=hx, ty=hy, angle=tilt,
+    )
+    right_ear = transform_points(
+        sample_bezier((20, -100), (50, -124), (82, -152), (108, -172), steps=10)
+        + sample_bezier((108, -172), (114, -142), (108, -94), (96, -32), steps=10),
+        tx=hx, ty=hy, angle=tilt,
+    )
+    c.draw_outlined_polygon(left_ear, CAT_ORANGE, INK, 6.5)
+    c.draw_outlined_polygon(right_ear, CAT_ORANGE, INK, 6.5)
+
+    # Salmon-pink inner ears + soft cream ear tufts
+    left_inner = transform_points(
+        [(-84, -56), (-96, -138), (-36, -94)], tx=hx, ty=hy, angle=tilt
+    )
+    right_inner = transform_points(
+        [(36, -94), (92, -142), (82, -56)], tx=hx, ty=hy, angle=tilt
+    )
+    c.fill_polygon(left_inner, CAT_EAR_PINK)
+    c.fill_polygon(right_inner, CAT_EAR_PINK)
+    c.fill_polygon(
+        transform_points([(-78, -66), (-88, -112), (-54, -90)], hx, hy, tilt),
+        CAT_EAR_SHADE, alpha=0.52,
+    )
+    c.fill_polygon(
+        transform_points([(54, -90), (84, -114), (76, -66)], hx, hy, tilt),
+        CAT_EAR_SHADE, alpha=0.52,
+    )
+    c.fill_polygon(
+        transform_points([(-80, -68), (-56, -86), (-68, -56)], hx, hy, tilt),
+        CAT_CREAM, alpha=0.88,
+    )
+    c.fill_polygon(
+        transform_points([(56, -86), (80, -68), (68, -56)], hx, hy, tilt),
+        CAT_CREAM, alpha=0.88,
+    )
+
+    # Main plush cat head with subtle fluffy side cheek tufts
+    head_base = ellipse_points(0, 0, 128, 108, steps=48)
+    head_world = transform_points(head_base, tx=hx, ty=hy, angle=tilt)
+    c.draw_outlined_polygon(head_world, CAT_ORANGE, INK, 6.5)
+
+    # Soft cheek tufts extending out left/right
+    left_tuft = transform_points(
+        [(-116, -2), (-142, 16), (-120, 26), (-136, 44), (-106, 48)],
+        hx, hy, tilt,
+    )
+    right_tuft = transform_points(
+        [(114, -4), (140, 14), (118, 24), (134, 42), (104, 46)],
+        hx, hy, tilt,
+    )
+    c.fill_polygon(left_tuft, CAT_ORANGE)
+    c.draw_polyline(left_tuft, 6.0, INK)
+    c.fill_polygon(right_tuft, CAT_ORANGE)
+    c.draw_polyline(right_tuft, 6.0, INK)
+    # Re-fill head interior cleanly to hide inner seam lines of cheek tufts
+    c.fill_polygon(transform_points(ellipse_points(0, 0, 124, 104, steps=48), hx, hy, tilt), CAT_ORANGE)
+
+    # Warm sunlit cheek highlight (soft so eyebrows stay crisp)
+    c.fill_ellipse(hx - 48, hy - 26, 42, 22, CAT_ORANGE_LIGHT, alpha=0.22, angle=tilt)
+
+    # Side cheek tabby stripes
+    for p0, p1 in [
+        ((-112, -4), (-76, 2)),
+        ((-116, 18), (-80, 22)),
+        ((76, 0), (114, -6)),
+        ((80, 22), (116, 18)),
+    ]:
+        wp0 = rotate_point(hx + p0[0], hy + p0[1], hx, hy, tilt)
+        wp1 = rotate_point(hx + p1[0], hy + p1[1], hx, hy, tilt)
+        c.draw_line(wp0[0], wp0[1], wp1[0], wp1[1], 9.0, CAT_STRIPE)
+
+    # Forehead tabby stripes peeking out beneath the stuck leaf
+    for lx, ly in [(-16, -86), (4, -90), (24, -86)]:
+        wp0 = rotate_point(hx + lx, hy + ly, hx, hy, tilt)
+        wp1 = rotate_point(hx + lx * 0.85, hy + ly + 32, hx, hy, tilt)
+        c.draw_line(wp0[0], wp0[1], wp1[0], wp1[1], 8.5, CAT_STRIPE)
+
+    # Fluffy cream muzzle pads shifted slightly right (glancing away from mess)
+    ml = rotate_point(hx - 14, hy + 36, hx, hy, tilt)
+    mr = rotate_point(hx + 36, hy + 36, hx, hy, tilt)
+    mc = rotate_point(hx + 11, hy + 50, hx, hy, tilt)
+    c.fill_ellipse(ml[0], ml[1], 38, 28, CAT_CREAM, angle=tilt)
+    c.fill_ellipse(mr[0], mr[1], 38, 28, CAT_CREAM, angle=tilt)
+    c.fill_ellipse(mc[0], mc[1], 40, 24, CAT_CREAM, angle=tilt)
+
+    # Cute lifted pink nose
+    nose = transform_points([(-4, 16), (26, 16), (11, 34)], tx=hx, ty=hy, angle=tilt)
+    c.draw_outlined_polygon(nose, CAT_NOSE_PINK, INK, 4.2)
+    nh = rotate_point(hx + 7, hy + 21, hx, hy, tilt)
+    c.fill_ellipse(nh[0], nh[1], 5.5, 3.2, CAT_NOSE_LIGHT, angle=tilt)
+
+    # Smug satisfied ":3" smile
+    s_left = transform_points(
+        sample_bezier((11, 34), (4, 52), (-16, 56), (-26, 44), steps=12), hx, hy, tilt
+    )
+    s_right = transform_points(
+        sample_bezier((11, 34), (20, 52), (42, 56), (52, 42), steps=12), hx, hy, tilt
+    )
+    c.draw_polyline(s_left, 4.8, INK)
+    c.draw_polyline(s_right, 4.8, INK)
+
+    # Half-closed smug eyes glancing clearly RIGHT away from the overturned pot
+    for ex_l, ey_l in [(-38.0, -14.0), (56.0, -14.0)]:
+        ex, ey = rotate_point(hx + ex_l, hy + ey_l, hx, hy, tilt)
+        c.fill_ellipse(ex, ey, 28, 18, CAT_EYE_WHITE, angle=tilt)
+        # Lime iris & dark pupil tucked to the far right edge
+        ix, iy = rotate_point(hx + ex_l + 11, hy + ey_l + 2, hx, hy, tilt)
+        c.fill_ellipse(ix, iy, 12.5, 13.5, CAT_EYE_IRIS, angle=tilt)
+        c.fill_ellipse(ix + 2.5, iy + 1, 6.8, 9.8, CAT_PUPIL, angle=tilt)
+        # Tiny glossy eye highlight glint
+        c.fill_circle(ix - 2.0, iy - 3.0, 2.6, CAT_EYE_WHITE)
+
+        # Heavy orange upper eyelid drooping halfway over the eye
+        lid_poly = transform_points(
+            [
+                (ex_l - 32, ey_l - 24),
+                (ex_l + 32, ey_l - 24),
+                (ex_l + 32, ey_l + 3),
+                (ex_l - 32, ey_l + 0),
+            ],
+            hx, hy, tilt,
+        )
+        c.fill_polygon(lid_poly, CAT_ORANGE)
+
+        # Bold arched smug eyelid line with tiny outer flick
+        lid_line = transform_points(
+            sample_bezier(
+                (ex_l - 30, ey_l - 2),
+                (ex_l - 10, ey_l + 6),
+                (ex_l + 14, ey_l + 6),
+                (ex_l + 32, ey_l - 4),
+                steps=14,
+            ),
+            hx, hy, tilt,
+        )
+        c.draw_polyline(lid_line, 7.0, INK)
+
+        # Lower cheek squint crease
+        low_line = transform_points(
+            sample_bezier(
+                (ex_l - 22, ey_l + 16),
+                (ex_l, ey_l + 20),
+                (ex_l + 18, ey_l + 18),
+                (ex_l + 26, ey_l + 13),
+                steps=10,
+            ),
+            hx, hy, tilt,
+        )
+        c.draw_polyline(low_line, 3.2, INK)
+
+    # Raised innocent tabby eyebrows
+    for brow in (
+        [(-66, -46), (-44, -56), (-20, -48)],
+        [(36, -48), (58, -58), (80, -46)],
+    ):
+        c.draw_polyline(transform_points(brow, hx, hy, tilt), 5.0, CAT_STRIPE)
+
+    # Dynamic curved whiskers
+    for p0, p1, p2 in (
+        ((-20, 34), (-78, 24), (-128, 20)),
+        ((-22, 44), (-80, 46), (-132, 54)),
+        ((-20, 52), (-74, 66), (-114, 80)),
+        ((42, 34), (102, 22), (154, 16)),
+        ((44, 44), (104, 44), (156, 52)),
+        ((42, 52), (96, 64), (138, 78)),
+    ):
+        c.draw_polyline(
+            transform_points(sample_quad(p0, p1, p2, steps=14), hx, hy, tilt),
+            3.8,
+            CAT_WHISKER,
+        )
+
+
+def draw_head_leaf(c: Canvas) -> None:
+    """The smoking gun: one vivid green leaf stuck squarely on its forehead."""
+    # Soft contact shadow directly on the orange forehead fur
+    sh_pts = transform_points(
+        make_leaf_polygon(96, 31, bend=12, steps=14),
+        tx=650,
+        ty=258,
+        angle=-0.46,
+    )
+    c.fill_polygon(sh_pts, CAT_STRIPE, alpha=0.48)
+
+    # Cute little brown/green stem poking up innocently
+    c.draw_bezier((652, 248), (642, 256), (634, 260), (626, 256), 8.0, INK)
+    c.draw_bezier((652, 248), (642, 256), (634, 260), (626, 256), 4.0, STEM_GREEN)
+
+    # Larger unmistakable green leaf perched across the brow between the ears
+    _draw_styled_leaf(c, 650, 248, 100, 32, -0.48, bend=12, stroke_w=5.5)
+
+
+def draw_scene(c: Canvas) -> None:
+    draw_background(c)
+    draw_shadows(c)
+    draw_paw_trail(c)
+    draw_pot(c)
+    draw_plant(c)
+    draw_soil(c)
+    # Two foreground leaves draped naturally over the tumbled soil edge
+    _draw_styled_leaf(c, 376, 668, 114, 32, 0.50, bend=-10, stroke_w=5.0, flip_highlight=True)
+    _draw_styled_leaf(c, 474, 792, 66, 22, 0.28, bend=8, stroke_w=4.5)
+    draw_cat_tail(c)
+    draw_cat_body(c)
+    draw_cat_paws(c)
+    draw_cat_head_and_face(c)
+    draw_head_leaf(c)
+
+
+def main() -> None:
+    canvas = Canvas(OUT_SIZE, OUT_SIZE, scale=SUPERSAMPLE)
+    draw_scene(canvas)
+    rgb = canvas.downsample_2x()
+    png_bytes = encode_png_rgb(rgb, OUT_SIZE, OUT_SIZE)
+
+    out_path = resolve_output_path()
+    with open(out_path, "wb") as f:
+        f.write(png_bytes)
+    print(f"Wrote {out_path} ({OUT_SIZE}x{OUT_SIZE} RGB, {len(png_bytes)} bytes)")
 
 
 if __name__ == "__main__":
